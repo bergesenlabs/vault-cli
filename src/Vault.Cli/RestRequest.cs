@@ -164,15 +164,18 @@ internal static class RestRequest
         ProblemBody? problem = null;
         try
         {
-            problem = ProblemReport.Parse(
-                response.Content.Headers.ContentType,
-                await ReadBodyAsync(response, cancellationToken));
+            if (ProblemReport.IsProblem(response.Content.Headers.ContentType))
+            {
+                problem = ProblemReport.Parse(await ReadBodyAsync(response, cancellationToken));
+            }
         }
         catch (Exception exception) when (!interrupt.IsRaised && exception
             is CliFailure or IOException or HttpRequestException or OperationCanceledException)
         {
             // The status is the answer. A body that cannot be read, or runs
-            // past the bound or the deadline, only costs the detail.
+            // past the bound or the deadline, only costs the detail. Once an
+            // interrupt is raised the failure propagates, and the run reports
+            // the interrupt whatever the failure was.
         }
 
         return new CliFailure(code, ProblemReport.Describe(status, code, problem, token));

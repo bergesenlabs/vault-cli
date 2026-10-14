@@ -337,7 +337,8 @@ public sealed class GetCommandTests
     /// <summary>
     /// A body that declares no length and never ends is cut off within one
     /// read of the bound. Were the bound checked only once the stream ended,
-    /// this test would never finish.
+    /// the read would run on until the budget expired, and this would exit
+    /// 102 having read far past the bound.
     /// </summary>
     [Fact]
     public async Task AStreamedOversizedBodyIsCutOffAtTheBound()
@@ -349,7 +350,12 @@ public sealed class GetCommandTests
             Content = new StreamContent(body),
         }));
 
-        CliRun run = await CliHarness.RunAsync(CliHarness.Environment(key), stub, CliHarness.Get());
+        CliRun run = await CliHarness.RunAsync(
+            CliHarness.Environment(key),
+            () => stub,
+            TimeSpan.FromSeconds(5),
+            null,
+            CliHarness.Get());
 
         Assert.Equal(110, run.ExitCode);
         Assert.Contains("larger than any Vault response", run.Stderr, StringComparison.Ordinal);
@@ -404,15 +410,61 @@ public sealed class GetCommandTests
             run.Stderr);
     }
 
+    /// <summary>
+    /// A refusal that is not a problem document is reported by its status
+    /// without its body being read, so an error page that trickles in, or
+    /// never finishes, does not hold the CLI for the budget.
+    /// </summary>
     [Fact]
-    public async Task AnInterruptWhileARefusalBodyIsReadExits115()
+    public async Task ARefusalThatIsNotAProblemDocumentIsNotRead()
+    {
+        string key = CliHarness.IssuedKey();
+        StubHandler stub = new((_, _) =>
+        {
+            HttpResponseMessage response = new(HttpStatusCode.BadGateway) { Content = new StreamContent(new StalledStream(null)) };
+            response.Content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("text/html");
+            return Task.FromResult(response);
+        });
+        System.Diagnostics.Stopwatch elapsed = System.Diagnostics.Stopwatch.StartNew();
+
+        CliRun run = await CliHarness.RunAsync(CliHarness.Environment(key), stub, CliHarness.Get());
+
+        Assert.Equal(110, run.ExitCode);
+        Assert.Equal(
+            "vault: the server failed or answered in a way vault does not expect (HTTP 502)\n",
+            run.Stderr);
+        Assert.True(elapsed.Elapsed < TimeSpan.FromSeconds(10), $"The refusal took {elapsed.Elapsed}.");
+    }
+
+    public static TheoryData<HttpStatusCode, string> InterruptedReads() => new()
+    {
+        { HttpStatusCode.OK, "breaks" },
+        { HttpStatusCode.OK, "crosses the bound" },
+        { HttpStatusCode.NotFound, "breaks" },
+        { HttpStatusCode.NotFound, "crosses the bound" },
+    };
+
+    /// <summary>
+    /// An interrupt that lands as a body read fails, or as it crosses the
+    /// bound, is reported as the interrupt. The read's own failure would
+    /// otherwise decide, as 102 or 110, and a 404 would stop being 106 or 115.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(InterruptedReads))]
+    public async Task AnInterruptDecidesWhateverTheReadDidAsItLanded(HttpStatusCode status, string read)
     {
         string key = CliHarness.IssuedKey();
         using CliInterrupt interrupt = new();
-        StubHandler stub = new((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound)
+        StubHandler stub = new((_, _) =>
         {
-            Content = new StreamContent(new StalledStream(interrupt)),
-        }));
+            HttpResponseMessage response = new(status)
+            {
+                Content = new StreamContent(new InterruptingStream(interrupt, read == "breaks")),
+            };
+            response.Content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue(
+                status == HttpStatusCode.OK ? "application/json" : "application/problem+json");
+            return Task.FromResult(response);
+        });
 
         CliRun run = await CliHarness.RunAsync(
             CliHarness.Environment(key),
@@ -421,6 +473,33 @@ public sealed class GetCommandTests
             interrupt,
             CliHarness.Get());
 
+        Assert.True(interrupt.IsRaised);
+        Assert.Equal(115, run.ExitCode);
+    }
+
+    [Fact]
+    public async Task AnInterruptWhileARefusalBodyIsReadExits115()
+    {
+        string key = CliHarness.IssuedKey();
+        using CliInterrupt interrupt = new();
+        StubHandler stub = new((_, _) =>
+        {
+            HttpResponseMessage response = new(HttpStatusCode.NotFound)
+            {
+                Content = new StreamContent(new StalledStream(interrupt)),
+            };
+            response.Content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/problem+json");
+            return Task.FromResult(response);
+        });
+
+        CliRun run = await CliHarness.RunAsync(
+            CliHarness.Environment(key),
+            () => stub,
+            null,
+            interrupt,
+            CliHarness.Get());
+
+        Assert.True(interrupt.IsRaised, "The refusal's body was never read.");
         Assert.Equal(115, run.ExitCode);
     }
 
@@ -755,6 +834,66 @@ public sealed class GetCommandTests
             buffer.AsSpan(offset, count).Fill((byte)'x');
             Interlocked.Add(ref bytesRead, count);
             return count;
+        }
+
+        public override void Flush()
+        {
+            // Nothing is written to a read-only stream.
+        }
+
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+
+        public override void SetLength(long value) => throw new NotSupportedException();
+
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    }
+
+    /// <summary>
+    /// A body that raises the interrupt on the read that would cross the
+    /// bound, then either throws as a dropped connection does or returns the
+    /// bytes that cross it. Reads are synchronous so no cancellation token is
+    /// consulted and the read's own failure is what reaches the CLI.
+    /// </summary>
+    private sealed class InterruptingStream(CliInterrupt interrupt, bool breaks) : Stream
+    {
+        private long position;
+
+        public override bool CanRead => true;
+
+        public override bool CanSeek => false;
+
+        public override bool CanWrite => false;
+
+        public override long Length => throw new NotSupportedException();
+
+        public override long Position
+        {
+            get => throw new NotSupportedException();
+            set => throw new NotSupportedException();
+        }
+
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            if (position + count > CliTransport.MaximumResponseBytes)
+            {
+                interrupt.Raise();
+                if (breaks)
+                {
+                    throw new IOException("The connection was reset.");
+                }
+            }
+
+            buffer.AsSpan(offset, count).Fill((byte)'x');
+            position += count;
+            return count;
+        }
+
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            byte[] chunk = new byte[buffer.Length];
+            int read = Read(chunk, 0, chunk.Length);
+            chunk.AsSpan(0, read).CopyTo(buffer.Span);
+            return ValueTask.FromResult(read);
         }
 
         public override void Flush()

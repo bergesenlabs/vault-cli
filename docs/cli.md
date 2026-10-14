@@ -257,12 +257,13 @@ line.
   never sent anywhere but the configured origin.
 - One request per command, with no retry.
 - **A 30-second budget** for the whole request, from connecting to the last
-  byte of the response. Expiry exits 102.
+  byte of the response. Expiry exits 102, unless the server's refusal had
+  already arrived, whose status then decides.
 - A successful response whose body is larger than 1 MiB is refused with 110
   without being read whole. The largest value Vault stores is far smaller. A
-  refusal's body is read only for its problem detail: past 1 MiB, broken, or
-  unfinished within the budget, it is dropped, and the refusal is reported by
-  its status and its own code.
+  refusal's body is read only when it is a problem document, and only for its
+  detail: past 1 MiB, broken, or unfinished within the budget, it is dropped,
+  and the refusal is reported by its status and its own code.
 - The request carries `User-Agent: vault-cli/<version>`, which the server
   records as it records any user agent and which decides nothing, and no other
   header that identifies the client.

@@ -84,18 +84,22 @@ internal static class ProblemReport
     }
 
     /// <summary>
-    /// The problem document in <paramref name="body"/>, or <see langword="null"/>
-    /// when the response is not one: another media type, a body that is not a
-    /// JSON object, or members that are not strings. A body that is not a
-    /// problem document is reported by its status alone.
+    /// Whether a refusal's body is worth reading at all. Anything but a
+    /// problem document is reported by its status alone, so its body is not
+    /// read, and a proxy's error page cannot hold the CLI for the budget.
     /// </summary>
-    public static ProblemBody? Parse(MediaTypeHeaderValue? contentType, byte[] body)
+    public static bool IsProblem(MediaTypeHeaderValue? contentType)
     {
-        if (!string.Equals(contentType?.MediaType, ProblemMediaType, StringComparison.OrdinalIgnoreCase))
-        {
-            return null;
-        }
+        return string.Equals(contentType?.MediaType, ProblemMediaType, StringComparison.OrdinalIgnoreCase);
+    }
 
+    /// <summary>
+    /// The problem document in <paramref name="body"/>, or <see langword="null"/>
+    /// when it is not one: a body that is not a JSON object, or members that
+    /// are not strings. The caller has already checked the media type.
+    /// </summary>
+    public static ProblemBody? Parse(byte[] body)
+    {
         try
         {
             return JsonSerializer.Deserialize(body, CliJsonContext.Default.ProblemBody);

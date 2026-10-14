@@ -56,18 +56,21 @@ internal static class VaultCli
             await GetAsync(invocation);
             return (int)CliExitCode.Success;
         }
+#pragma warning disable CA1031 // An interrupt decides the code whatever failure it caused, and anything unanticipated is 117.
+        catch (Exception) when (invocation.Interrupt.IsRaised)
+        {
+            // Raised before the value was written, so the run reports the
+            // interrupt rather than whichever failure the cancellation, or a
+            // read that broke as it landed, happened to produce.
+            CliFailure interrupted = RestRequest.Interrupted();
+            Report(invocation.Stderr, interrupted.Message);
+            return (int)interrupted.Code;
+        }
         catch (CliFailure failure)
         {
             Report(invocation.Stderr, failure.Message);
             return (int)failure.Code;
         }
-        catch (OperationCanceledException) when (invocation.Interrupt.IsRaised)
-        {
-            CliFailure interrupted = RestRequest.Interrupted();
-            Report(invocation.Stderr, interrupted.Message);
-            return (int)interrupted.Code;
-        }
-#pragma warning disable CA1031 // Any failure the CLI did not anticipate is 117, never a runtime crash status.
         catch (Exception exception)
 #pragma warning restore CA1031
         {

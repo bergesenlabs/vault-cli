@@ -18,7 +18,8 @@ internal static class CliTransport
 {
     /// <summary>
     /// The whole budget for one command's request, from connecting to the last
-    /// byte of the response. Expiry is a transport failure, 102. Thirty
+    /// byte of the response. Expiry is a transport failure, 102, unless a
+    /// refusal's status has already arrived, which then decides. Thirty
     /// seconds is long past what one read takes, and short enough that a CI
     /// step waiting on an unreachable host fails within its first minute.
     /// </summary>

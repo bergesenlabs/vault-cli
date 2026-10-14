@@ -101,7 +101,7 @@ vault get <reference> [--totp] [--newline] [--url <https-url>]
   has. The field name is matched as the server matches it, ignoring case and
   surrounding spaces.
 - `vault get <entry-id> --totp` prints the entry's current TOTP code, and
-  nothing else.
+  nothing else. An entry with no TOTP seed is absent, 106.
 - `--newline` adds one line feed after the value. Without it the value is
   written exactly, byte for byte, with no newline added; a value that itself
   ends in a newline keeps it.
@@ -147,7 +147,9 @@ the same thing quoted or not. The one exception is a Windows batch file, where
 each `%` is written `%%`.
 
 A field cannot be `.` or `..`, because neither can travel as a path segment.
-No part may be empty or only spaces.
+No part may be empty or only spaces. A field whose name contains `/` is sent
+correctly as `%2F`, but the server does not yet find it by that name and
+answers 404, so it exits 106 until #512 is fixed.
 
 **Name references are specified here and not yet resolved.** This release
 parses them fully and refuses them with 100, saying name references are not
@@ -211,7 +213,7 @@ each code; a test holds the two tables to the same codes and meanings.
 | 108 | Conflict or precondition: the server answered 409, 412, or 428 | nothing a read can raise: REST answers these only to writes, and `vault get` maps them only in case |
 | 109 | Rate limited: the server answered 429 after the retry cap | `vault get`, at once until the retry in #509 |
 | 110 | Server or protocol failure: 5xx, a 1xx or success status the endpoint does not document, or a response the CLI cannot parse | `vault get` |
-| 111 | Request refused: any other 4xx, including an oversized limit | `vault get`, such as the 400 for `--totp` on an entry that holds no TOTP seed |
+| 111 | Request refused: any other 4xx, including an oversized limit | `vault get`, such as the 400 for `--totp` when an entry's stored seed cannot produce a code |
 | 112 | Incomplete: the server marked a result truncated where a complete one was required | nothing yet: `vault list` and `vault search`, #254 |
 | 113 | Interactive shell refused as the target | nothing yet: `vault run`, #256 |
 | 114 | Child could not be started: not found or not executable | nothing yet: `vault run`, #256 |

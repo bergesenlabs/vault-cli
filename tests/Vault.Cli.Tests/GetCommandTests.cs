@@ -517,6 +517,34 @@ public sealed class GetCommandTests
         Assert.Equal(115, run.ExitCode);
     }
 
+    /// <summary>
+    /// The interrupt lands as the last byte of the body is read, after the
+    /// request can no longer be cancelled, so only the check immediately
+    /// before the write stands between it and a value on stdout.
+    /// </summary>
+    [Fact]
+    public async Task AnInterruptAfterTheBodyIsReadButBeforeTheWriteExits115()
+    {
+        string key = CliHarness.IssuedKey();
+        using CliInterrupt interrupt = new();
+        StubHandler stub = new((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StreamContent(new InterruptAtEndStream(
+                Encoding.UTF8.GetBytes(Json.Field("must not appear")),
+                interrupt)),
+        }));
+
+        CliRun run = await CliHarness.RunAsync(
+            CliHarness.Environment(key),
+            () => stub,
+            null,
+            interrupt,
+            CliHarness.Get());
+
+        Assert.True(interrupt.IsRaised);
+        Assert.Equal(115, run.ExitCode);
+    }
+
     [Fact]
     public async Task AnInterruptBeforeTheRequestSendsNothing()
     {
@@ -606,6 +634,33 @@ public sealed class GetCommandTests
     private sealed class UnseekableStream(byte[] bytes) : MemoryStream(bytes)
     {
         public override bool CanSeek => false;
+    }
+
+    private sealed class InterruptAtEndStream(byte[] bytes, CliInterrupt interrupt) : MemoryStream(bytes)
+    {
+        public override bool CanSeek => false;
+
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            int read = base.Read(buffer, offset, count);
+            if (read == 0)
+            {
+                interrupt.Raise();
+            }
+
+            return read;
+        }
+
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            int read = base.Read(buffer.Span);
+            if (read == 0)
+            {
+                interrupt.Raise();
+            }
+
+            return ValueTask.FromResult(read);
+        }
     }
 
     private sealed class FailingStream(byte[] prefix) : Stream

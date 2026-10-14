@@ -78,13 +78,20 @@ internal static class RestRequest
             using HttpResponseMessage response = await invoker.SendAsync(request, linked.Token);
             int status = (int)response.StatusCode;
             CliExitCode code = ForStatus(status);
-            return code == CliExitCode.Success
+            if (code != CliExitCode.Success)
+            {
+                throw await RefusalAsync(response, status, code, token, linked.Token);
+            }
+
+            // Every read REST v1 answers with 200 is JSON. Anything else, a
+            // captive portal's page or a site that is not Vault, is refused
+            // before its body is read, so it cannot hold the CLI for the
+            // budget and then be reported as a network failure.
+            return IsJson(response.Content.Headers.ContentType)
                 ? await ReadBodyAsync(response, linked.Token)
-                : throw await RefusalAsync(response, status, code, token, interrupt, linked.Token);
-        }
-        catch (OperationCanceledException) when (interrupt.IsRaised)
-        {
-            throw Interrupted();
+                : throw new CliFailure(
+                    CliExitCode.ServerOrProtocol,
+                    "the server answered with something other than JSON; is the endpoint a Vault server?");
         }
         catch (OperationCanceledException) when (deadline.IsCancellationRequested)
         {
@@ -111,6 +118,11 @@ internal static class RestRequest
         return new CliFailure(
             CliExitCode.Interrupted,
             "interrupted before the value was written");
+    }
+
+    private static bool IsJson(MediaTypeHeaderValue? contentType)
+    {
+        return string.Equals(contentType?.MediaType, "application/json", StringComparison.OrdinalIgnoreCase);
     }
 
     private static Uri Under(Uri origin, string relative)
@@ -147,7 +159,6 @@ internal static class RestRequest
         int status,
         CliExitCode code,
         string token,
-        CliInterrupt interrupt,
         CancellationToken cancellationToken)
     {
         switch (code)
@@ -169,13 +180,13 @@ internal static class RestRequest
                 problem = ProblemReport.Parse(await ReadBodyAsync(response, cancellationToken));
             }
         }
-        catch (Exception exception) when (!interrupt.IsRaised && exception
+        catch (Exception exception) when (exception
             is CliFailure or IOException or HttpRequestException or OperationCanceledException)
         {
             // The status is the answer. A body that cannot be read, or runs
-            // past the bound or the deadline, only costs the detail. Once an
-            // interrupt is raised the failure propagates, and the run reports
-            // the interrupt whatever the failure was.
+            // past the bound or the deadline, only costs the detail. An
+            // interrupt that cancelled the read is still reported as one,
+            // because VaultCli maps every failure under an interrupt to 115.
         }
 
         return new CliFailure(code, ProblemReport.Describe(status, code, problem, token));

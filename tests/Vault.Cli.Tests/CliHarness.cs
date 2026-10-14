@@ -87,6 +87,33 @@ internal static class CliHarness
     }
 
     /// <summary>
+    /// A run whose stdout is <paramref name="stdout"/>, for a test about the
+    /// write itself. Stderr is still one line that never holds the token.
+    /// </summary>
+    public static async Task<(int ExitCode, string Stderr)> RunWithStdoutAsync(
+        IReadOnlyDictionary<string, string?> environment,
+        HttpMessageHandler handler,
+        Stream stdout,
+        CliInterrupt interrupt,
+        params string[] arguments)
+    {
+        using StringWriter stderr = new();
+        int exitCode = await VaultCli.RunAsync(new CliInvocation(
+            arguments,
+            name => environment.TryGetValue(name, out string? value) ? value : null,
+            stdout,
+            stderr,
+            interrupt,
+            () => handler,
+            CliTransport.Timeout));
+
+        string text = stderr.ToString();
+        Assert.Single(text.Split('\n', StringSplitOptions.RemoveEmptyEntries));
+        Assert.DoesNotContain(environment[CliCredential.KeyVariable]!, text, StringComparison.Ordinal);
+        return (exitCode, text);
+    }
+
+    /// <summary>
     /// The arguments for <c>vault get</c> on the id form of
     /// <see cref="EntryId"/> and <paramref name="field"/>.
     /// </summary>

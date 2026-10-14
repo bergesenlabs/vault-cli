@@ -322,7 +322,7 @@ public sealed class GetCommandTests
         EndlessStream body = new();
         StubHandler stub = new((_, _) =>
         {
-            HttpResponseMessage response = new(HttpStatusCode.OK) { Content = new StreamContent(body) };
+            HttpResponseMessage response = new(HttpStatusCode.OK) { Content = StubHandler.AsJson(new StreamContent(body)) };
             response.Content.Headers.ContentLength = CliTransport.MaximumResponseBytes + 1;
             return Task.FromResult(response);
         });
@@ -347,7 +347,7 @@ public sealed class GetCommandTests
         EndlessStream body = new();
         StubHandler stub = new((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
         {
-            Content = new StreamContent(body),
+            Content = StubHandler.AsJson(new StreamContent(body)),
         }));
 
         CliRun run = await CliHarness.RunAsync(
@@ -678,7 +678,7 @@ public sealed class GetCommandTests
             interrupt.Raise();
             return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
             {
-                Content = new StringContent(Json.Field("must not appear")),
+                Content = StubHandler.AsJson(new StringContent(Json.Field("must not appear"))),
             });
         });
 
@@ -704,9 +704,9 @@ public sealed class GetCommandTests
         using CliInterrupt interrupt = new();
         StubHandler stub = new((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
         {
-            Content = new StreamContent(new InterruptAtEndStream(
+            Content = StubHandler.AsJson(new StreamContent(new InterruptAtEndStream(
                 Encoding.UTF8.GetBytes(Json.Field("must not appear")),
-                interrupt)),
+                interrupt))),
         }));
 
         CliRun run = await CliHarness.RunAsync(
@@ -718,6 +718,70 @@ public sealed class GetCommandTests
 
         Assert.True(interrupt.IsRaised);
         Assert.Equal(115, run.ExitCode);
+    }
+
+    /// <summary>
+    /// The write is the one step that cannot be taken back. A stdout that
+    /// fails part way exits 117 and says part of the value may have reached
+    /// it, whether or not an interrupt landed during the write: once the
+    /// write has started, "interrupted before the value was written" would be
+    /// false.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AStdoutThatFailsPartWayExits117AndSaysSo(bool interruptDuringWrite)
+    {
+        string key = CliHarness.IssuedKey();
+        using CliInterrupt interrupt = new();
+        BreakingStdout stdout = new(interruptDuringWrite ? interrupt : null);
+
+        (int exitCode, string stderr) = await CliHarness.RunWithStdoutAsync(
+            CliHarness.Environment(key),
+            StubHandler.Value(new string('v', 10_000)),
+            stdout,
+            interrupt,
+            CliHarness.Get());
+
+        Assert.Equal(interruptDuringWrite, interrupt.IsRaised);
+        Assert.Equal(117, exitCode);
+        Assert.Equal(
+            "vault: stdout failed while the value was being written, and part of it may have reached stdout\n",
+            stderr);
+        Assert.Equal(5_000, stdout.Accepted);
+    }
+
+    /// <summary>
+    /// A success that is not JSON, a captive portal's page or a site that is
+    /// not Vault, is refused as 110 before its body is read, so it cannot hold
+    /// the CLI for the budget and then be reported as a network failure.
+    /// </summary>
+    [Theory]
+    [InlineData("text/html")]
+    [InlineData("application/problem+json")]
+    [InlineData(null)]
+    public async Task ASuccessThatIsNotJsonIsRefusedUnread(string? mediaType)
+    {
+        string key = CliHarness.IssuedKey();
+        EndlessStream body = new();
+        StubHandler stub = new((_, _) =>
+        {
+            HttpResponseMessage response = new(HttpStatusCode.OK) { Content = new StreamContent(body) };
+            if (mediaType is not null)
+            {
+                response.Content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue(mediaType);
+            }
+
+            return Task.FromResult(response);
+        });
+
+        CliRun run = await CliHarness.RunAsync(CliHarness.Environment(key), stub, CliHarness.Get());
+
+        Assert.Equal(110, run.ExitCode);
+        Assert.Equal(
+            "vault: the server answered with something other than JSON; is the endpoint a Vault server?\n",
+            run.Stderr);
+        Assert.Equal(0, body.BytesRead);
     }
 
     [Fact]
@@ -776,7 +840,7 @@ public sealed class GetCommandTests
         string key = CliHarness.IssuedKey();
         StubHandler stub = new((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
         {
-            Content = new StreamContent(new FailingStream("{\"value\":\"partial-"u8.ToArray())),
+            Content = StubHandler.AsJson(new StreamContent(new FailingStream("{\"value\":\"partial-"u8.ToArray()))),
         }));
 
         CliRun run = await CliHarness.RunAsync(CliHarness.Environment(key), stub, CliHarness.Get());
@@ -809,6 +873,50 @@ public sealed class GetCommandTests
     /// <summary>
     /// A body that never ends, counting what was taken from it.
     /// </summary>
+    /// <summary>
+    /// A stdout that takes half of what it is given and then fails, as a
+    /// full disk behind a redirect does, raising the interrupt first if given
+    /// one.
+    /// </summary>
+    private sealed class BreakingStdout(CliInterrupt? interrupt) : Stream
+    {
+        public int Accepted { get; private set; }
+
+        public override bool CanRead => false;
+
+        public override bool CanSeek => false;
+
+        public override bool CanWrite => true;
+
+        public override long Length => throw new NotSupportedException();
+
+        public override long Position
+        {
+            get => throw new NotSupportedException();
+            set => throw new NotSupportedException();
+        }
+
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            Accepted += buffer.Length / 2;
+            interrupt?.Raise();
+            throw new IOException("No space left on device.");
+        }
+
+        public override void Flush()
+        {
+            // Nothing is buffered.
+        }
+
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+
+        public override void SetLength(long value) => throw new NotSupportedException();
+    }
+
     private sealed class EndlessStream : Stream
     {
         private long bytesRead;

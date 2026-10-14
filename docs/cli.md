@@ -199,9 +199,12 @@ working id reference means dropping its field part.
 
 The codes are a published interface: a number never changes meaning once
 released, and a new condition takes the lowest of the reserved spares. Every
-failure exits non-zero, writes nothing to stdout, and writes one line to
-stderr. The table is ADR 0015's, with the commands in this release that raise
-each code; a test holds the two tables to the same codes and meanings.
+failure exits non-zero and writes one line to stderr, and every failure before
+the value is written leaves stdout empty. The write itself is the one step
+that cannot be taken back: if stdout fails part way, such as a full disk
+behind a redirect, the CLI exits 117 and says part of the value may have
+reached it. The table is ADR 0015's, with the commands in this release that
+raise each code; a test holds the two tables to the same codes and meanings.
 
 | Code | Meaning | Raised by |
 | --- | --- | --- |
@@ -259,6 +262,8 @@ line.
 - **A 30-second budget** for the whole request, from connecting to the last
   byte of the response. Expiry exits 102, unless the server's refusal had
   already arrived, whose status then decides.
+- A successful response that is not JSON, such as a captive portal's page, is
+  refused with 110 before its body is read.
 - A successful response whose body is larger than 1 MiB is refused with 110
   without being read whole. The largest value Vault stores is far smaller. A
   refusal's body is read only when it is a problem document, and only for its
@@ -274,7 +279,8 @@ line.
 - Write to disk: no cache of a key, a response, or an identifier, no temporary
   file, no log, no terminal title.
 - Put a key, a value, or a response body on stderr.
-- Exit 0 without writing a value, or write a value and then fail.
+- Exit 0 without writing a value, or start writing one before the whole
+  response has been read and parsed.
 - Send the `Authorization` header before the endpoint and the key have both
   been checked, or to any origin but the configured one.
 - Ask for `reveal=true`. It reads one field, or one TOTP code, per call.

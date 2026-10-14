@@ -59,6 +59,16 @@ internal sealed class StubHandler(Func<HttpRequestMessage, CancellationToken, Ta
         });
     }
 
+    /// <summary>
+    /// Marks <paramref name="content"/> as JSON, as every success REST v1
+    /// answers is; the CLI refuses an unmarked success body without reading it.
+    /// </summary>
+    public static HttpContent AsJson(HttpContent content)
+    {
+        content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
+        return content;
+    }
+
     public static StubHandler Value(string value)
     {
         return Answer(HttpStatusCode.OK, Json.Field(value));

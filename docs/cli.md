@@ -147,9 +147,13 @@ the same thing quoted or not. The one exception is a Windows batch file, where
 each `%` is written `%%`.
 
 A field cannot be `.` or `..`, because neither can travel as a path segment.
-No part may be empty or only spaces. A field whose name contains `/` is sent
-correctly as `%2F`, but the server does not yet find it by that name and
-answers 404, so it exits 106 until #512 is fixed.
+No part may be empty or only spaces.
+
+A field whose name contains `/` is sent correctly, as `%2F`, but until #512
+is fixed the server does not decode that escape when it looks the field up. It
+answers 404, so the CLI exits 106, unless the entry also has a field whose name
+holds the literal text `%2F` where the slash would be, which it answers
+instead. Name fields without a slash until then.
 
 **Name references are specified here and not yet resolved.** This release
 parses them fully and refuses them with 100, saying name references are not
@@ -254,8 +258,11 @@ line.
 - One request per command, with no retry.
 - **A 30-second budget** for the whole request, from connecting to the last
   byte of the response. Expiry exits 102.
-- A response body larger than 1 MiB is refused with 110 without being read
-  whole. The largest value Vault stores is far smaller.
+- A successful response whose body is larger than 1 MiB is refused with 110
+  without being read whole. The largest value Vault stores is far smaller. A
+  refusal's body is read only for its problem detail: past 1 MiB, broken, or
+  unfinished within the budget, it is dropped, and the refusal is reported by
+  its status and its own code.
 - The request carries `User-Agent: vault-cli/<version>`, which the server
   records as it records any user agent and which decides nothing, and no other
   header that identifies the client.

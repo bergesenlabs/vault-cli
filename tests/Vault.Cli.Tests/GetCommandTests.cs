@@ -136,21 +136,28 @@ public sealed class GetCommandTests
     public async Task EveryRequestCarriesTheUserAgentAndNoOtherClientHeader()
     {
         string key = CliHarness.IssuedKey();
-        StubHandler stub = StubHandler.Value("v");
+        StubHandler field = StubHandler.Value("v");
+        StubHandler totp = StubHandler.Answer(HttpStatusCode.OK, "{\"code\":\"1\"}");
+        StubHandler refused = StubHandler.Answer(HttpStatusCode.NotFound);
         Version version = typeof(VaultCli).Assembly.GetName().Version!;
 
-        await CliHarness.RunAsync(CliHarness.Environment(key), stub, CliHarness.Get());
+        await CliHarness.RunAsync(CliHarness.Environment(key), field, CliHarness.Get());
         await CliHarness.RunAsync(
             CliHarness.Environment(key),
-            StubHandler.Answer(HttpStatusCode.OK, "{\"code\":\"1\"}"),
+            totp,
             "get",
             CliHarness.EntryId.ToString("D"),
             "--totp");
+        await CliHarness.RunAsync(CliHarness.Environment(key), refused, CliHarness.Get());
 
-        RecordedRequest request = Assert.Single(stub.Requests);
-        Assert.Equal($"vault-cli/{version.Major}.{version.Minor}.{version.Build}", request.UserAgent);
-        Assert.Matches(@"^vault-cli/\d+\.\d+\.\d+$", request.UserAgent);
-        Assert.Equal(["Authorization", "User-Agent"], request.HeaderNames);
+        RecordedRequest[] requests =
+            [Assert.Single(field.Requests), Assert.Single(totp.Requests), Assert.Single(refused.Requests)];
+        Assert.All(requests, request =>
+        {
+            Assert.Equal($"vault-cli/{version.Major}.{version.Minor}.{version.Build}", request.UserAgent);
+            Assert.Matches(@"^vault-cli/\d+\.\d+\.\d+$", request.UserAgent);
+            Assert.Equal(["Authorization", "User-Agent"], request.HeaderNames);
+        });
     }
 
     [Theory]
@@ -286,6 +293,10 @@ public sealed class GetCommandTests
         Assert.Equal(" "u8.ToArray(), run.Stdout);
     }
 
+    /// <summary>
+    /// A lone surrogate is refused by the JSON reader, as a body the CLI
+    /// cannot parse, before any value exists to encode.
+    /// </summary>
     [Fact]
     public async Task AValueThatIsNotValidUnicodeIsNotWritten()
     {
@@ -297,28 +308,22 @@ public sealed class GetCommandTests
             CliHarness.Get());
 
         Assert.Equal(110, run.ExitCode);
+        Assert.Equal("vault: the server's response could not be read as Vault's\n", run.Stderr);
     }
 
     /// <summary>
-    /// A body past the bound is refused without being held whole, whether it
-    /// declares its length or streams it.
+    /// A declared length past the bound is refused before a byte of the body
+    /// is read.
     /// </summary>
-    [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public async Task AnOversizedBodyIs110(bool declaresLength)
+    [Fact]
+    public async Task ADeclaredOversizedBodyIs110WithoutBeingRead()
     {
         string key = CliHarness.IssuedKey();
-        string value = new('x', CliTransport.MaximumResponseBytes);
+        EndlessStream body = new();
         StubHandler stub = new((_, _) =>
         {
-            byte[] bytes = Encoding.UTF8.GetBytes(Json.Field(value));
-            HttpResponseMessage response = new(HttpStatusCode.OK)
-            {
-                Content = declaresLength
-                    ? new ByteArrayContent(bytes)
-                    : new StreamContent(new UnseekableStream(bytes)),
-            };
+            HttpResponseMessage response = new(HttpStatusCode.OK) { Content = new StreamContent(body) };
+            response.Content.Headers.ContentLength = CliTransport.MaximumResponseBytes + 1;
             return Task.FromResult(response);
         });
 
@@ -326,6 +331,97 @@ public sealed class GetCommandTests
 
         Assert.Equal(110, run.ExitCode);
         Assert.Contains("larger than any Vault response", run.Stderr, StringComparison.Ordinal);
+        Assert.Equal(0, body.BytesRead);
+    }
+
+    /// <summary>
+    /// A body that declares no length and never ends is cut off within one
+    /// read of the bound. Were the bound checked only once the stream ended,
+    /// this test would never finish.
+    /// </summary>
+    [Fact]
+    public async Task AStreamedOversizedBodyIsCutOffAtTheBound()
+    {
+        string key = CliHarness.IssuedKey();
+        EndlessStream body = new();
+        StubHandler stub = new((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StreamContent(body),
+        }));
+
+        CliRun run = await CliHarness.RunAsync(CliHarness.Environment(key), stub, CliHarness.Get());
+
+        Assert.Equal(110, run.ExitCode);
+        Assert.Contains("larger than any Vault response", run.Stderr, StringComparison.Ordinal);
+        Assert.InRange(
+            body.BytesRead,
+            CliTransport.MaximumResponseBytes,
+            CliTransport.MaximumResponseBytes + (64 * 1024));
+    }
+
+    public static TheoryData<string> UnreadableRefusalBodies() =>
+        ["declared oversized", "streamed oversized", "fails part way", "never finishes"];
+
+    /// <summary>
+    /// The status is the answer to a refusal, and its body only adds detail.
+    /// A refusal whose body is oversized, breaks, or never finishes is still
+    /// reported by its own code, never as 110, which never takes a 4xx, and
+    /// never as 102.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(UnreadableRefusalBodies))]
+    public async Task ARefusalWhoseBodyCannotBeReadKeepsItsStatusCode(string kind)
+    {
+        string key = CliHarness.IssuedKey();
+        StubHandler stub = new((_, _) =>
+        {
+            Stream body = kind switch
+            {
+                "fails part way" => new FailingStream("{\"title\":\"Not"u8.ToArray()),
+                "never finishes" => new StalledStream(null),
+                _ => new EndlessStream(),
+            };
+            HttpResponseMessage response = new(HttpStatusCode.NotFound) { Content = new StreamContent(body) };
+            response.Content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/problem+json");
+            if (kind == "declared oversized")
+            {
+                response.Content.Headers.ContentLength = CliTransport.MaximumResponseBytes + 1;
+            }
+
+            return Task.FromResult(response);
+        });
+
+        CliRun run = await CliHarness.RunAsync(
+            CliHarness.Environment(key),
+            () => stub,
+            TimeSpan.FromMilliseconds(500),
+            null,
+            CliHarness.Get());
+
+        Assert.Equal(106, run.ExitCode);
+        Assert.Equal(
+            "vault: not found, or outside what the agent key can reach (HTTP 404)\n",
+            run.Stderr);
+    }
+
+    [Fact]
+    public async Task AnInterruptWhileARefusalBodyIsReadExits115()
+    {
+        string key = CliHarness.IssuedKey();
+        using CliInterrupt interrupt = new();
+        StubHandler stub = new((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound)
+        {
+            Content = new StreamContent(new StalledStream(interrupt)),
+        }));
+
+        CliRun run = await CliHarness.RunAsync(
+            CliHarness.Environment(key),
+            () => stub,
+            null,
+            interrupt,
+            CliHarness.Get());
+
+        Assert.Equal(115, run.ExitCode);
     }
 
     /// <summary>
@@ -631,9 +727,87 @@ public sealed class GetCommandTests
         Assert.NotEqual(105, run.ExitCode);
     }
 
-    private sealed class UnseekableStream(byte[] bytes) : MemoryStream(bytes)
+    /// <summary>
+    /// A body that never ends, counting what was taken from it.
+    /// </summary>
+    private sealed class EndlessStream : Stream
     {
+        private long bytesRead;
+
+        public long BytesRead => Interlocked.Read(ref bytesRead);
+
+        public override bool CanRead => true;
+
         public override bool CanSeek => false;
+
+        public override bool CanWrite => false;
+
+        public override long Length => throw new NotSupportedException();
+
+        public override long Position
+        {
+            get => throw new NotSupportedException();
+            set => throw new NotSupportedException();
+        }
+
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            buffer.AsSpan(offset, count).Fill((byte)'x');
+            Interlocked.Add(ref bytesRead, count);
+            return count;
+        }
+
+        public override void Flush()
+        {
+            // Nothing is written to a read-only stream.
+        }
+
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+
+        public override void SetLength(long value) => throw new NotSupportedException();
+
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    }
+
+    /// <summary>
+    /// A body that never sends a byte, and optionally raises an interrupt
+    /// the moment it is first read.
+    /// </summary>
+    private sealed class StalledStream(CliInterrupt? interrupt) : Stream
+    {
+        public override bool CanRead => true;
+
+        public override bool CanSeek => false;
+
+        public override bool CanWrite => false;
+
+        public override long Length => throw new NotSupportedException();
+
+        public override long Position
+        {
+            get => throw new NotSupportedException();
+            set => throw new NotSupportedException();
+        }
+
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            interrupt?.Raise();
+            await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+            return 0;
+        }
+
+        public override void Flush()
+        {
+            // Nothing is written to a read-only stream.
+        }
+
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+
+        public override void SetLength(long value) => throw new NotSupportedException();
+
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
     }
 
     private sealed class InterruptAtEndStream(byte[] bytes, CliInterrupt interrupt) : MemoryStream(bytes)

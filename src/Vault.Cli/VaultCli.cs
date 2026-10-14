@@ -37,6 +37,13 @@ internal static class VaultCli
 {
     private const string DiagnosticPrefix = "vault: ";
 
+    /// <summary>
+    /// The JSON reader already refuses a body whose text is not valid
+    /// Unicode, as 110, so a value that reaches the write always encodes. The
+    /// encoder throws rather than substituting all the same, so a value that
+    /// somehow did not would exit 117 instead of printing something other
+    /// than the secret.
+    /// </summary>
     private static readonly UTF8Encoding StrictUtf8 = new(
         encoderShouldEmitUTF8Identifier: false,
         throwOnInvalidBytes: true);
@@ -85,7 +92,9 @@ internal static class VaultCli
         {
             throw new CliFailure(
                 CliExitCode.Usage,
-                "name references are not supported yet; use <entry-id>/<field>");
+                arguments.Totp
+                    ? "name references are not supported yet; with --totp, use the entry id alone"
+                    : "name references are not supported yet; use <entry-id>/<field>");
         }
 
         Uri origin = CliEndpoint.Resolve(
@@ -111,7 +120,7 @@ internal static class VaultCli
         string value = arguments.Totp
             ? RestBodies.TotpCode(body)
             : RestBodies.FieldValue(body);
-        byte[] output = Encode(arguments.Newline ? value + "\n" : value);
+        byte[] output = StrictUtf8.GetBytes(arguments.Newline ? value + "\n" : value);
 
         if (invocation.Interrupt.IsRaised)
         {
@@ -120,20 +129,6 @@ internal static class VaultCli
 
         await invocation.Stdout.WriteAsync(output, CancellationToken.None);
         await invocation.Stdout.FlushAsync(CancellationToken.None);
-    }
-
-    private static byte[] Encode(string value)
-    {
-        try
-        {
-            return StrictUtf8.GetBytes(value);
-        }
-        catch (EncoderFallbackException)
-        {
-            throw new CliFailure(
-                CliExitCode.ServerOrProtocol,
-                "the server's response holds text that is not valid Unicode");
-        }
     }
 
     private static void Report(TextWriter stderr, string message)

@@ -90,7 +90,11 @@ public sealed class EntryReferenceTests
         Assert.Empty(stub.Requests);
         if (expected != Refused)
         {
-            Assert.Contains("name references are not supported yet", run.Stderr, StringComparison.Ordinal);
+            Assert.Equal(
+                totp
+                    ? "vault: name references are not supported yet; with --totp, use the entry id alone\n"
+                    : "vault: name references are not supported yet; use <entry-id>/<field>\n",
+                run.Stderr);
         }
     }
 

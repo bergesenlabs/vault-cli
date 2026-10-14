@@ -27,8 +27,10 @@ internal static class CliTransport
     /// <summary>
     /// The most of a response body the CLI reads. The largest value Vault
     /// stores is a 32,768-character note, which JSON escaping cannot take past
-    /// a quarter of this, so a larger body is not a Vault response and is
-    /// refused as one the CLI cannot parse, 110, without being held whole.
+    /// a quarter of this, so a larger successful body is not a Vault response
+    /// and is refused as one the CLI cannot parse, 110, without being held
+    /// whole. A refusal's larger body is dropped instead, and the refusal is
+    /// reported by its own status.
     /// </summary>
     public const int MaximumResponseBytes = 1024 * 1024;
 

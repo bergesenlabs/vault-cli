@@ -26,11 +26,20 @@ internal static class Program
                 CliTransport.Timeout));
         }
 #pragma warning disable CA1031 // Even a failure setting up the streams exits 117, not with a runtime crash status.
-        catch (Exception)
-#pragma warning restore CA1031
+        catch (Exception exception)
         {
+            try
+            {
+                Console.Error.Write($"vault: internal error ({exception.GetType().Name})\n");
+            }
+            catch (Exception)
+            {
+                // Stderr itself is what failed; the exit code still says so.
+            }
+
             return (int)CliExitCode.Internal;
         }
+#pragma warning restore CA1031
     }
 
     /// <summary>

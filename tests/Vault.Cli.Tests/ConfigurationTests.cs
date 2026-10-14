@@ -51,37 +51,54 @@ public sealed class ConfigurationTests
     }
 
     /// <summary>
-    /// A secret passed as an unknown option, or typed where a command goes,
-    /// is not repeated into the diagnostic. A name that has the shape of an
-    /// option or command is.
+    /// Nothing typed on the command line is repeated into a diagnostic, not
+    /// even a word that has the shape of a command or an option name. Vault's
+    /// own passphrase generator joins lowercase words with hyphens, so a
+    /// passphrase pasted where the command goes looks exactly like one, and
+    /// stderr is what a CI log keeps.
     /// </summary>
-    [Fact]
-    public async Task AnUnknownOptionIsNamedOnlyWhenItLooksLikeOne()
+    [Theory]
+    [InlineData("abbey-able-about", "x")]
+    [InlineData("get", "--abbey-able-about")]
+    [InlineData("get", "--key=abbey-able-about")]
+    [InlineData("abbey", "x")]
+    [InlineData("get", "-abbey")]
+    public async Task NoUnknownCommandOrOptionIsRepeated(string first, string second)
     {
         string key = CliHarness.IssuedKey();
 
-        CliRun named = await CliHarness.RunAsync(
+        CliRun run = await CliHarness.RunAsync(
             CliHarness.Environment(key),
             StubHandler.Value("v"),
-            CliHarness.Get("Password", "--colour"));
-        CliRun withValue = await CliHarness.RunAsync(
-            CliHarness.Environment(key),
-            StubHandler.Value("v"),
-            CliHarness.Get("Password", $"--key={key}"));
-        CliRun secretAsOption = await CliHarness.RunAsync(
-            CliHarness.Environment(key),
-            StubHandler.Value("v"),
-            CliHarness.Get("Password", $"--{key}"));
-        CliRun secretAsCommand = await CliHarness.RunAsync(
+            first == "get" ? CliHarness.Get("Password", second) : [first, second]);
+
+        Assert.Equal(100, run.ExitCode);
+        Assert.DoesNotContain("abbey", run.Stderr, StringComparison.Ordinal);
+        Assert.DoesNotContain("--key", run.Stderr, StringComparison.Ordinal);
+        Assert.Equal(
+            first == "get"
+                ? $"vault: unknown option; {CliArguments.Usage}\n"
+                : $"vault: unknown command; {CliArguments.Usage}\n",
+            run.Stderr);
+    }
+
+    [Fact]
+    public async Task TheKeyTypedAsACommandOrOptionIsNotRepeated()
+    {
+        string key = CliHarness.IssuedKey();
+
+        CliRun asCommand = await CliHarness.RunAsync(
             CliHarness.Environment(key),
             StubHandler.Value("v"),
             key,
             "x");
+        CliRun asOption = await CliHarness.RunAsync(
+            CliHarness.Environment(key),
+            StubHandler.Value("v"),
+            CliHarness.Get("Password", $"--{key}"));
 
-        Assert.Contains("unknown option --colour;", named.Stderr, StringComparison.Ordinal);
-        Assert.Contains("unknown option --key;", withValue.Stderr, StringComparison.Ordinal);
-        Assert.Contains("unknown option;", secretAsOption.Stderr, StringComparison.Ordinal);
-        Assert.Contains("unknown command;", secretAsCommand.Stderr, StringComparison.Ordinal);
+        Assert.Equal(100, asCommand.ExitCode);
+        Assert.Equal(100, asOption.ExitCode);
     }
 
     [Theory]

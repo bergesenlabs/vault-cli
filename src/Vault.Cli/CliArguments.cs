@@ -1,5 +1,3 @@
-using System.Text.RegularExpressions;
-
 namespace Vault.Cli;
 
 /// <summary>
@@ -16,12 +14,13 @@ namespace Vault.Cli;
 /// <para>
 /// An unknown command or option, a missing value, an option given twice, and
 /// a missing or extra argument are each a usage error, 100. No diagnostic
-/// repeats an argument's value: something typed in the wrong place may be a
-/// secret, and stderr is what a CI log keeps. A command or option name is
-/// named back only when it has the shape of one.
+/// repeats anything typed on the command line, not even an unknown word that
+/// looks like a command or an option name, because a generated passphrase
+/// looks exactly like one, and stderr is what a CI log keeps. A diagnostic
+/// names only the options and the command the CLI itself defines.
 /// </para>
 /// </remarks>
-internal sealed partial record CliArguments(
+internal sealed record CliArguments(
     string Reference,
     bool Totp,
     bool Newline,
@@ -96,9 +95,7 @@ internal sealed partial record CliArguments(
                     break;
 
                 default:
-                    throw Failure(OptionName().IsMatch(name)
-                        ? $"unknown option {name}"
-                        : "unknown option");
+                    throw Failure("unknown option");
             }
         }
 
@@ -109,9 +106,7 @@ internal sealed partial record CliArguments(
 
         if (positional[0] != GetCommand)
         {
-            throw Failure(CommandName().IsMatch(positional[0])
-                ? $"unknown command {positional[0]}"
-                : "unknown command");
+            throw Failure("unknown command");
         }
 
         return positional.Count switch
@@ -142,10 +137,4 @@ internal sealed partial record CliArguments(
     {
         return new CliFailure(CliExitCode.Usage, $"{message}; {Usage}");
     }
-
-    [GeneratedRegex("^--?[a-z][a-z0-9-]{0,30}$", RegexOptions.CultureInvariant)]
-    private static partial Regex OptionName();
-
-    [GeneratedRegex("^[a-z][a-z0-9-]{0,30}$", RegexOptions.CultureInvariant)]
-    private static partial Regex CommandName();
 }

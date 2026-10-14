@@ -1,0 +1,122 @@
+using System.Text;
+
+using Vault.Core.AgentKeys;
+
+namespace Vault.Cli.Tests;
+
+/// <summary>
+/// What one in-process run of the CLI produced.
+/// </summary>
+internal sealed record CliRun(int ExitCode, byte[] Stdout, string Stderr)
+{
+    public string StdoutText => Encoding.UTF8.GetString(Stdout);
+}
+
+/// <summary>
+/// Drives <see cref="VaultCli.RunAsync"/> the way <c>Program</c> does, with
+/// the environment, the handler, and the timeout injected.
+/// </summary>
+/// <remarks>
+/// Every run asserts the two properties no path may break, whatever the test
+/// is about: a failure writes nothing to stdout and exactly one line to
+/// stderr, and the token never reaches either stream.
+/// </remarks>
+internal static class CliHarness
+{
+    public const string Origin = "https://vault.test";
+
+    public static readonly Guid EntryId = Guid.Parse("3f2a8c1e-5b7d-4e9f-a0c1-2d3e4f5a6b7c");
+
+    public static string IssuedKey()
+    {
+        return AgentTokenGenerator.Generate().Value;
+    }
+
+    /// <summary>
+    /// An environment holding a valid key and endpoint, with the given
+    /// variables replaced; a <see langword="null"/> value unsets one.
+    /// </summary>
+    public static Dictionary<string, string?> Environment(
+        string key,
+        params (string Name, string? Value)[] overrides)
+    {
+        Dictionary<string, string?> environment = new(StringComparer.Ordinal)
+        {
+            [CliCredential.KeyVariable] = key,
+            [CliEndpoint.Variable] = Origin,
+        };
+        foreach ((string name, string? value) in overrides)
+        {
+            environment[name] = value;
+        }
+
+        return environment;
+    }
+
+    public static Task<CliRun> RunAsync(
+        IReadOnlyDictionary<string, string?> environment,
+        HttpMessageHandler handler,
+        params string[] arguments)
+    {
+        return RunAsync(environment, () => handler, null, null, arguments);
+    }
+
+    public static async Task<CliRun> RunAsync(
+        IReadOnlyDictionary<string, string?> environment,
+        Func<HttpMessageHandler> createHandler,
+        TimeSpan? timeout,
+        CliInterrupt? interrupt,
+        params string[] arguments)
+    {
+        using MemoryStream stdout = new();
+        using StringWriter stderr = new();
+        using CliInterrupt owned = new();
+        CliInterrupt used = interrupt ?? owned;
+        int exitCode = await VaultCli.RunAsync(new CliInvocation(
+            arguments,
+            name => environment.TryGetValue(name, out string? value) ? value : null,
+            stdout,
+            stderr,
+            used,
+            createHandler,
+            timeout ?? CliTransport.Timeout));
+
+        CliRun run = new(exitCode, stdout.ToArray(), stderr.ToString());
+        AssertContract(run, environment);
+        return run;
+    }
+
+    /// <summary>
+    /// The arguments for <c>vault get</c> on the id form of
+    /// <see cref="EntryId"/> and <paramref name="field"/>.
+    /// </summary>
+    public static string[] Get(string field = "Password", params string[] options)
+    {
+        return ["get", $"{EntryId:D}/{EntryReference.Escape(field)}", .. options];
+    }
+
+    private static void AssertContract(
+        CliRun run,
+        IReadOnlyDictionary<string, string?> environment)
+    {
+        if (run.ExitCode != 0)
+        {
+            Assert.Empty(run.Stdout);
+            Assert.StartsWith("vault: ", run.Stderr, StringComparison.Ordinal);
+            Assert.EndsWith("\n", run.Stderr, StringComparison.Ordinal);
+            Assert.Single(run.Stderr.Split('\n', StringSplitOptions.RemoveEmptyEntries));
+        }
+        else
+        {
+            Assert.Empty(run.Stderr);
+            Assert.NotEmpty(run.Stdout);
+        }
+
+        if (environment.TryGetValue(CliCredential.KeyVariable, out string? key)
+            && !string.IsNullOrEmpty(key))
+        {
+            Assert.DoesNotContain(key, run.Stderr, StringComparison.Ordinal);
+            Assert.DoesNotContain(key, run.StdoutText, StringComparison.Ordinal);
+        }
+    }
+}

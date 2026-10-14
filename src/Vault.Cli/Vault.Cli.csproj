@@ -1,0 +1,33 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!--
+    The command-line client, ADR 0015 and docs/cli.md.
+
+    It takes no package: no PackageReference here, and nothing in
+    Directory.Packages.props. The one entry in its lock file,
+    Microsoft.NET.ILLink.Tasks, is not a dependency of the binary. The SDK
+    adds it implicitly because IsAotCompatible needs the trim and AOT
+    analyzers, which ship in that pack, and eng/license-policy.json restricts
+    it to this project.
+
+    IsAotCompatible is set from the first commit because #270 publishes this
+    project with native AOT. With TreatWarningsAsErrors from
+    Directory.Build.props, a reflection-based JsonSerializer call, or anything
+    else the trimmer cannot see through, fails the build here rather than at
+    packaging time.
+
+    It references neither Vault.Core nor Vault.Web. The CLI is a client of the
+    REST v1 wire contract, and nothing on the server side belongs in a binary
+    that is copied onto CI runners.
+  -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>vault</AssemblyName>
+    <RootNamespace>Vault.Cli</RootNamespace>
+    <Version>0.1.0</Version>
+    <IsAotCompatible>true</IsAotCompatible>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Vault.Cli.Tests" />
+  </ItemGroup>
+</Project>

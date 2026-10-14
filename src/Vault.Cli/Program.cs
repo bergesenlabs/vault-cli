@@ -1,0 +1,55 @@
+using System.Runtime.InteropServices;
+
+namespace Vault.Cli;
+
+/// <summary>
+/// The process entry point: real streams, the real environment, the real
+/// handler, and the signal handlers that raise <see cref="CliInterrupt"/>.
+/// </summary>
+internal static class Program
+{
+    private static async Task<int> Main(string[] args)
+    {
+        try
+        {
+            using CliInterrupt interrupt = new();
+            using PosixSignalRegistration? sigint = OnSignal(PosixSignal.SIGINT, interrupt);
+            using PosixSignalRegistration? sigterm = OnSignal(PosixSignal.SIGTERM, interrupt);
+            await using Stream stdout = Console.OpenStandardOutput();
+            return await VaultCli.RunAsync(new CliInvocation(
+                args,
+                Environment.GetEnvironmentVariable,
+                stdout,
+                Console.Error,
+                interrupt,
+                CliTransport.CreateHandler,
+                CliTransport.Timeout));
+        }
+#pragma warning disable CA1031 // Even a failure setting up the streams exits 117, not with a runtime crash status.
+        catch (Exception)
+#pragma warning restore CA1031
+        {
+            return (int)CliExitCode.Internal;
+        }
+    }
+
+    /// <summary>
+    /// Ctrl+C and <c>SIGTERM</c> cancel the run rather than kill the process,
+    /// so it exits 115 on its own terms with nothing on stdout.
+    /// </summary>
+    private static PosixSignalRegistration? OnSignal(PosixSignal signal, CliInterrupt interrupt)
+    {
+        try
+        {
+            return PosixSignalRegistration.Create(signal, context =>
+            {
+                context.Cancel = true;
+                interrupt.Raise();
+            });
+        }
+        catch (PlatformNotSupportedException)
+        {
+            return null;
+        }
+    }
+}

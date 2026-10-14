@@ -1,0 +1,151 @@
+using System.Globalization;
+using System.Net.Http.Headers;
+using System.Text;
+using System.Text.Json;
+
+namespace Vault.Cli;
+
+/// <summary>
+/// Turns a refused response into the one line written to stderr.
+/// </summary>
+/// <remarks>
+/// <para>
+/// The line names the condition and the status, then the problem document's
+/// <c>title</c>, <c>detail</c>, and <c>type</c> when the body is one. Nothing
+/// else in the body is repeated: no extension member, no other text, and no
+/// header. REST v1 composes its problem text never to repeat a submitted value
+/// (<c>docs/rest-api-v1.md</c>, "Errors"), and the CLI adds nothing the
+/// server withheld.
+/// </para>
+/// <para>
+/// The three members are server text arriving on a terminal or a CI log, so
+/// control and formatting characters are replaced and each member is capped.
+/// A line break or an escape sequence in a title cannot break the one-line
+/// diagnostic or drive the terminal. The bearer token is removed from them
+/// first, so even a server that echoed it back could not put it in a log
+/// through the CLI.
+/// </para>
+/// </remarks>
+internal static class ProblemReport
+{
+    public const string ProblemMediaType = "application/problem+json";
+
+    /// <summary>
+    /// The one message every 401 gets. The server answers an unknown, revoked,
+    /// expired, and emptied-grant key identically, with no body, and the CLI
+    /// reads none, so every 401 is reported byte for byte the same.
+    /// </summary>
+    public const string Unauthorized =
+        "the server did not accept the agent key (HTTP 401)";
+
+    private const int MaximumMemberLength = 200;
+
+    private const char Replacement = '?';
+
+    private const string Redacted = "[redacted]";
+
+    public static string Describe(
+        int status,
+        CliExitCode code,
+        ProblemBody? problem,
+        string token)
+    {
+        string condition = code switch
+        {
+            CliExitCode.Forbidden => "the agent key does not hold the permission this needs",
+            CliExitCode.Absent => "not found, or outside what the agent key can reach",
+            CliExitCode.Conflict => "the server reported a conflict or an unmet precondition",
+            CliExitCode.RateLimited => "rate limited; try again later",
+            CliExitCode.RequestRefused => "the server refused the request",
+            _ => "the server failed or answered in a way vault does not expect",
+        };
+
+        StringBuilder line = new(condition);
+        line.Append(CultureInfo.InvariantCulture, $" (HTTP {status})");
+        string? title = Clean(problem?.Title, token);
+        string? detail = Clean(problem?.Detail, token);
+        string? type = Clean(problem?.Type, token);
+        if (title is not null)
+        {
+            line.Append(": ").Append(title);
+        }
+
+        if (detail is not null)
+        {
+            line.Append(": ").Append(detail);
+        }
+
+        if (type is not null)
+        {
+            line.Append(" (").Append(type).Append(')');
+        }
+
+        return line.ToString();
+    }
+
+    /// <summary>
+    /// The problem document in <paramref name="body"/>, or <see langword="null"/>
+    /// when the response is not one: another media type, a body that is not a
+    /// JSON object, or members that are not strings. A body that is not a
+    /// problem document is reported by its status alone.
+    /// </summary>
+    public static ProblemBody? Parse(MediaTypeHeaderValue? contentType, byte[] body)
+    {
+        if (!string.Equals(contentType?.MediaType, ProblemMediaType, StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+
+        try
+        {
+            return JsonSerializer.Deserialize(body, CliJsonContext.Default.ProblemBody);
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
+    private static string? Clean(string? text, string token)
+    {
+        if (text is null)
+        {
+            return null;
+        }
+
+        text = text.Replace(token, Redacted, StringComparison.Ordinal);
+
+        StringBuilder cleaned = new(Math.Min(text.Length, MaximumMemberLength));
+        foreach (char character in text)
+        {
+            if (cleaned.Length == MaximumMemberLength)
+            {
+                break;
+            }
+
+            cleaned.Append(IsSafe(character) ? character : Replacement);
+        }
+
+        if (cleaned.Length > 0 && char.IsHighSurrogate(cleaned[^1]))
+        {
+            cleaned.Length--;
+        }
+
+        string result = cleaned.ToString().Trim();
+        return result.Length == 0 ? null : result;
+    }
+
+    private static bool IsSafe(char character)
+    {
+        return CharUnicodeInfo.GetUnicodeCategory(character) switch
+        {
+            UnicodeCategory.Control
+                or UnicodeCategory.Format
+                or UnicodeCategory.LineSeparator
+                or UnicodeCategory.ParagraphSeparator
+                or UnicodeCategory.PrivateUse
+                or UnicodeCategory.OtherNotAssigned => false,
+            _ => true,
+        };
+    }
+}

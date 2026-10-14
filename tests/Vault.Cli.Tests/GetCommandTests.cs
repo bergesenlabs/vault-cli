@@ -1,0 +1,653 @@
+using System.Net;
+using System.Text;
+
+namespace Vault.Cli.Tests;
+
+/// <summary>
+/// <c>vault get</c> against a stub: what reaches stdout, what the request
+/// carries, and how every status maps to an exit code.
+/// </summary>
+public sealed class GetCommandTests
+{
+    [Theory]
+    [InlineData("correct horse battery staple")]
+    [InlineData("ends with a newline\n")]
+    [InlineData("two\r\nlines")]
+    [InlineData("café ☃ \U0001F511")]
+    public async Task TheValueIsWrittenExactlyWithNoTrailingNewline(string value)
+    {
+        string key = CliHarness.IssuedKey();
+        StubHandler stub = StubHandler.Value(value);
+
+        CliRun run = await CliHarness.RunAsync(CliHarness.Environment(key), stub, CliHarness.Get());
+
+        Assert.Equal(0, run.ExitCode);
+        Assert.Equal(Encoding.UTF8.GetBytes(value), run.Stdout);
+        Assert.Empty(run.Stderr);
+        Assert.Single(stub.Requests);
+    }
+
+    [Theory]
+    [InlineData("s3cret")]
+    [InlineData("ends with a newline\n")]
+    public async Task NewlineAppendsExactlyOneLineFeed(string value)
+    {
+        string key = CliHarness.IssuedKey();
+
+        CliRun run = await CliHarness.RunAsync(
+            CliHarness.Environment(key),
+            StubHandler.Value(value),
+            CliHarness.Get("Password", "--newline"));
+
+        Assert.Equal(0, run.ExitCode);
+        Assert.Equal(Encoding.UTF8.GetBytes(value + "\n"), run.Stdout);
+    }
+
+    [Fact]
+    public async Task TheRequestIsOneGetOfTheFieldWithTheBearerToken()
+    {
+        string key = CliHarness.IssuedKey();
+        StubHandler stub = StubHandler.Value("v");
+
+        await CliHarness.RunAsync(CliHarness.Environment(key), stub, CliHarness.Get("Username"));
+
+        RecordedRequest request = Assert.Single(stub.Requests);
+        Assert.Equal(HttpMethod.Get, request.Method);
+        Assert.Equal(
+            $"{CliHarness.Origin}/api/v1/entries/{CliHarness.EntryId:D}/fields/Username",
+            request.Uri.AbsoluteUri);
+        Assert.Equal($"Bearer {key}", request.Authorization);
+        Assert.DoesNotContain("reveal", request.Uri.Query, StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// The field is one path segment however it is spelled. A space, a
+    /// slash, a percent sign, and a non-ASCII letter each arrive escaped, so
+    /// the slash cannot split the segment and the percent sign cannot be read
+    /// as the start of an escape the CLI did not write.
+    /// </summary>
+    [Fact]
+    public async Task AFieldNameIsSentAsOnePercentEncodedSegment()
+    {
+        string key = CliHarness.IssuedKey();
+        StubHandler stub = StubHandler.Value("v");
+
+        CliRun run = await CliHarness.RunAsync(
+            CliHarness.Environment(key),
+            stub,
+            CliHarness.Get("API key/prod 100% été"));
+
+        Assert.Equal(0, run.ExitCode);
+        Uri uri = Assert.Single(stub.Requests).Uri;
+        Assert.Equal(
+            $"/api/v1/entries/{CliHarness.EntryId:D}/fields/API%20key%2Fprod%20100%25%20%C3%A9t%C3%A9",
+            uri.AbsolutePath);
+        Assert.Equal(7, uri.Segments.Length);
+        Assert.Equal(
+            "API key/prod 100% été",
+            Uri.UnescapeDataString(uri.Segments[^1]));
+    }
+
+    [Fact]
+    public async Task TotpCallsTheTotpEndpointAndWritesTheCodeOnly()
+    {
+        string key = CliHarness.IssuedKey();
+        StubHandler stub = StubHandler.Answer(
+            HttpStatusCode.OK,
+            "{\"code\":\"492039\",\"expiresAtUtc\":\"2026-10-14T10:00:30+00:00\",\"periodSeconds\":30}");
+
+        CliRun run = await CliHarness.RunAsync(
+            CliHarness.Environment(key),
+            stub,
+            "get",
+            CliHarness.EntryId.ToString("D"),
+            "--totp");
+
+        Assert.Equal(0, run.ExitCode);
+        Assert.Equal("492039"u8.ToArray(), run.Stdout);
+        Assert.Equal(
+            $"/api/v1/entries/{CliHarness.EntryId:D}/totp",
+            Assert.Single(stub.Requests).Uri.AbsolutePath);
+    }
+
+    [Fact]
+    public async Task TotpHonoursNewline()
+    {
+        string key = CliHarness.IssuedKey();
+
+        CliRun run = await CliHarness.RunAsync(
+            CliHarness.Environment(key),
+            StubHandler.Answer(HttpStatusCode.OK, "{\"code\":\"012345\"}"),
+            "--newline",
+            "get",
+            "--totp",
+            CliHarness.EntryId.ToString("D"));
+
+        Assert.Equal(0, run.ExitCode);
+        Assert.Equal("012345\n"u8.ToArray(), run.Stdout);
+    }
+
+    /// <summary>
+    /// The user agent names the CLI and its version, and nothing else names
+    /// the client: the request carries exactly the bearer token and the user
+    /// agent.
+    /// </summary>
+    [Fact]
+    public async Task EveryRequestCarriesTheUserAgentAndNoOtherClientHeader()
+    {
+        string key = CliHarness.IssuedKey();
+        StubHandler stub = StubHandler.Value("v");
+        Version version = typeof(VaultCli).Assembly.GetName().Version!;
+
+        await CliHarness.RunAsync(CliHarness.Environment(key), stub, CliHarness.Get());
+        await CliHarness.RunAsync(
+            CliHarness.Environment(key),
+            StubHandler.Answer(HttpStatusCode.OK, "{\"code\":\"1\"}"),
+            "get",
+            CliHarness.EntryId.ToString("D"),
+            "--totp");
+
+        RecordedRequest request = Assert.Single(stub.Requests);
+        Assert.Equal($"vault-cli/{version.Major}.{version.Minor}.{version.Build}", request.UserAgent);
+        Assert.Matches(@"^vault-cli/\d+\.\d+\.\d+$", request.UserAgent);
+        Assert.Equal(["Authorization", "User-Agent"], request.HeaderNames);
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.BadRequest, 111)]
+    [InlineData(HttpStatusCode.Unauthorized, 104)]
+    [InlineData(HttpStatusCode.Forbidden, 105)]
+    [InlineData(HttpStatusCode.NotFound, 106)]
+    [InlineData(HttpStatusCode.MethodNotAllowed, 111)]
+    [InlineData(HttpStatusCode.Conflict, 108)]
+    [InlineData(HttpStatusCode.PreconditionFailed, 108)]
+    [InlineData(HttpStatusCode.RequestEntityTooLarge, 111)]
+    [InlineData((HttpStatusCode)418, 111)]
+    [InlineData(HttpStatusCode.PreconditionRequired, 108)]
+    [InlineData(HttpStatusCode.TooManyRequests, 109)]
+    [InlineData(HttpStatusCode.InternalServerError, 110)]
+    [InlineData(HttpStatusCode.ServiceUnavailable, 110)]
+    [InlineData((HttpStatusCode)599, 110)]
+    [InlineData(HttpStatusCode.Created, 110)]
+    [InlineData(HttpStatusCode.Accepted, 110)]
+    [InlineData(HttpStatusCode.NoContent, 110)]
+    [InlineData(HttpStatusCode.MovedPermanently, 103)]
+    [InlineData(HttpStatusCode.NotModified, 103)]
+    [InlineData(HttpStatusCode.TemporaryRedirect, 103)]
+    public async Task EachStatusMapsToItsExitCodeAfterExactlyOneAttempt(
+        HttpStatusCode status,
+        int expected)
+    {
+        string key = CliHarness.IssuedKey();
+        StubHandler stub = StubHandler.Answer(
+            status,
+            "{\"type\":\"https://vault.invalid/problems/x\",\"title\":\"T\"}",
+            "application/problem+json",
+            response => response.Headers.Location = new Uri("https://elsewhere.test/"));
+
+        CliRun run = await CliHarness.RunAsync(CliHarness.Environment(key), stub, CliHarness.Get());
+
+        Assert.Equal(expected, run.ExitCode);
+        Assert.Empty(run.Stdout);
+        Assert.Single(stub.Requests);
+        Assert.Contains($"HTTP {(int)status}", run.Stderr, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// A 429 is reported at once. The bounded retry arrives in #509; until
+    /// then a second attempt would be a retry nobody bounded.
+    /// </summary>
+    [Fact]
+    public async Task ARateLimitIsNotRetried()
+    {
+        string key = CliHarness.IssuedKey();
+        StubHandler stub = StubHandler.Answer(
+            HttpStatusCode.TooManyRequests,
+            configure: response => response.Headers.RetryAfter = new System.Net.Http.Headers.RetryConditionHeaderValue(TimeSpan.FromSeconds(1)));
+
+        CliRun run = await CliHarness.RunAsync(CliHarness.Environment(key), stub, CliHarness.Get());
+
+        Assert.Equal(109, run.ExitCode);
+        Assert.Single(stub.Requests);
+    }
+
+    [Theory]
+    [InlineData("not json")]
+    [InlineData("")]
+    [InlineData("null")]
+    [InlineData("[]")]
+    [InlineData("{}")]
+    [InlineData("{\"value\":null}")]
+    [InlineData("{\"value\":5}")]
+    [InlineData("{\"Value\":\"wrong case\"}")]
+    [InlineData("{\"value\":\"a\",\"value\":\"b\"}")]
+    [InlineData("{\"value\":\"a\"} trailing")]
+    [InlineData("{\"value\":\"a\"")]
+    public async Task ASuccessBodyTheCliCannotParseIs110(string body)
+    {
+        string key = CliHarness.IssuedKey();
+        StubHandler stub = StubHandler.Answer(HttpStatusCode.OK, body);
+
+        CliRun run = await CliHarness.RunAsync(CliHarness.Environment(key), stub, CliHarness.Get());
+
+        Assert.Equal(110, run.ExitCode);
+        Assert.Single(stub.Requests);
+    }
+
+    [Theory]
+    [InlineData("{}")]
+    [InlineData("{\"code\":\"\"}")]
+    [InlineData("{\"code\":null}")]
+    [InlineData("{\"value\":\"123456\"}")]
+    public async Task ATotpBodyWithoutACodeIs110(string body)
+    {
+        string key = CliHarness.IssuedKey();
+
+        CliRun run = await CliHarness.RunAsync(
+            CliHarness.Environment(key),
+            StubHandler.Answer(HttpStatusCode.OK, body),
+            "get",
+            CliHarness.EntryId.ToString("D"),
+            "--totp");
+
+        Assert.Equal(110, run.ExitCode);
+    }
+
+    /// <summary>
+    /// The server stores a blank optional field as an empty value and returns
+    /// it. A script capturing the output cannot tell an empty string from a
+    /// value, so the CLI reports it as absent rather than exiting 0.
+    /// </summary>
+    [Fact]
+    public async Task AFieldThatHoldsNoValueIsAbsentNotAnEmptySuccess()
+    {
+        string key = CliHarness.IssuedKey();
+
+        CliRun run = await CliHarness.RunAsync(
+            CliHarness.Environment(key),
+            StubHandler.Answer(HttpStatusCode.OK, "{\"value\":\"\"}"),
+            CliHarness.Get("Notes"));
+
+        Assert.Equal(106, run.ExitCode);
+        Assert.Contains("holds no value", run.Stderr, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task AWhitespaceValueIsAValue()
+    {
+        string key = CliHarness.IssuedKey();
+
+        CliRun run = await CliHarness.RunAsync(
+            CliHarness.Environment(key),
+            StubHandler.Value(" "),
+            CliHarness.Get());
+
+        Assert.Equal(0, run.ExitCode);
+        Assert.Equal(" "u8.ToArray(), run.Stdout);
+    }
+
+    [Fact]
+    public async Task AValueThatIsNotValidUnicodeIsNotWritten()
+    {
+        string key = CliHarness.IssuedKey();
+
+        CliRun run = await CliHarness.RunAsync(
+            CliHarness.Environment(key),
+            StubHandler.Answer(HttpStatusCode.OK, "{\"value\":\"a\\ud800b\"}"),
+            CliHarness.Get());
+
+        Assert.Equal(110, run.ExitCode);
+    }
+
+    /// <summary>
+    /// A body past the bound is refused without being held whole, whether it
+    /// declares its length or streams it.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task AnOversizedBodyIs110(bool declaresLength)
+    {
+        string key = CliHarness.IssuedKey();
+        string value = new('x', CliTransport.MaximumResponseBytes);
+        StubHandler stub = new((_, _) =>
+        {
+            byte[] bytes = Encoding.UTF8.GetBytes(Json.Field(value));
+            HttpResponseMessage response = new(HttpStatusCode.OK)
+            {
+                Content = declaresLength
+                    ? new ByteArrayContent(bytes)
+                    : new StreamContent(new UnseekableStream(bytes)),
+            };
+            return Task.FromResult(response);
+        });
+
+        CliRun run = await CliHarness.RunAsync(CliHarness.Environment(key), stub, CliHarness.Get());
+
+        Assert.Equal(110, run.ExitCode);
+        Assert.Contains("larger than any Vault response", run.Stderr, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// The server answers every authentication failure with an empty 401, and
+    /// the CLI reads nothing from one, so a 401 that does carry a body or
+    /// extra headers is reported byte for byte as the plain one is.
+    /// </summary>
+    [Fact]
+    public async Task EveryUnauthorizedResponseIsReportedIdentically()
+    {
+        string key = CliHarness.IssuedKey();
+        StubHandler[] answers =
+        [
+            StubHandler.Answer(
+                HttpStatusCode.Unauthorized,
+                configure: response => response.Headers.WwwAuthenticate.ParseAdd("Bearer")),
+            StubHandler.Answer(
+                HttpStatusCode.Unauthorized,
+                "{\"type\":\"https://vault.invalid/problems/revoked\",\"title\":\"Key revoked\",\"detail\":\"Revoked on Tuesday\"}",
+                "application/problem+json"),
+            StubHandler.Answer(
+                HttpStatusCode.Unauthorized,
+                "expired",
+                "text/plain",
+                response => response.Headers.WwwAuthenticate.ParseAdd(
+                    "Bearer error=\"invalid_token\", error_description=\"The token expired\"")),
+        ];
+
+        List<CliRun> runs = [];
+        foreach (StubHandler answer in answers)
+        {
+            runs.Add(await CliHarness.RunAsync(CliHarness.Environment(key), answer, CliHarness.Get()));
+        }
+
+        Assert.All(runs, run => Assert.Equal(104, run.ExitCode));
+        Assert.Single(runs.Select(run => run.Stderr).Distinct(StringComparer.Ordinal));
+        Assert.DoesNotContain("revoked", runs[1].Stderr, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("expired", runs[2].Stderr, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task AProblemDocumentIsReportedByTypeTitleAndDetailAlone()
+    {
+        string key = CliHarness.IssuedKey();
+        const string Problem =
+            """
+            {
+              "type": "https://vault.invalid/problems/not-found",
+              "title": "Not found",
+              "status": 404,
+              "detail": "No such vault, collection, entry, or field.",
+              "instance": "/api/v1/entries/x/fields/INSTANCE-MARKER",
+              "traceId": "00-TRACE-MARKER-01",
+              "extra": { "nested": "NESTED-MARKER", "list": ["LIST-MARKER"] }
+            }
+            """;
+
+        CliRun run = await CliHarness.RunAsync(
+            CliHarness.Environment(key),
+            StubHandler.Answer(HttpStatusCode.NotFound, Problem, "application/problem+json"),
+            CliHarness.Get());
+
+        Assert.Equal(106, run.ExitCode);
+        Assert.Equal(
+            "vault: not found, or outside what the agent key can reach (HTTP 404): Not found:"
+                + " No such vault, collection, entry, or field."
+                + " (https://vault.invalid/problems/not-found)\n",
+            run.Stderr);
+        Assert.DoesNotContain("MARKER", run.Stderr, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("application/json", "{\"title\":\"Not a problem\"}")]
+    [InlineData("text/html", "<h1>Gateway</h1>")]
+    [InlineData("application/problem+json", "not json")]
+    [InlineData("application/problem+json", "{\"title\":7}")]
+    [InlineData("application/problem+json", "[\"title\"]")]
+    public async Task ABodyThatIsNotAProblemDocumentIsReportedByStatusAlone(
+        string mediaType,
+        string body)
+    {
+        string key = CliHarness.IssuedKey();
+
+        CliRun run = await CliHarness.RunAsync(
+            CliHarness.Environment(key),
+            StubHandler.Answer(HttpStatusCode.BadGateway, body, mediaType),
+            CliHarness.Get());
+
+        Assert.Equal(110, run.ExitCode);
+        Assert.Equal(
+            "vault: the server failed or answered in a way vault does not expect (HTTP 502)\n",
+            run.Stderr);
+    }
+
+    /// <summary>
+    /// Problem text is server text on a terminal. A line break cannot split
+    /// the one diagnostic line, an escape sequence cannot reach the terminal,
+    /// and a member cannot run on without bound.
+    /// </summary>
+    [Fact]
+    public async Task ProblemTextCannotBreakTheLineOrDriveTheTerminal()
+    {
+        string key = CliHarness.IssuedKey();
+        string title = "Line one\nLine two\u001b[31m red ‮ reversed " + new string('t', 500);
+        string body = "{\"title\":" + Json.Quote(title) + ",\"detail\":\"d\\r\\ne\"}";
+
+        CliRun run = await CliHarness.RunAsync(
+            CliHarness.Environment(key),
+            StubHandler.Answer(HttpStatusCode.BadRequest, body, "application/problem+json"),
+            CliHarness.Get());
+
+        Assert.Equal(111, run.ExitCode);
+        Assert.DoesNotContain('\u001b', run.Stderr);
+        Assert.DoesNotContain('‮', run.Stderr);
+        Assert.DoesNotContain('\r', run.Stderr);
+        Assert.Contains("Line one?Line two?[31m red ? reversed", run.Stderr, StringComparison.Ordinal);
+        Assert.Contains(": d??e", run.Stderr, StringComparison.Ordinal);
+        Assert.True(run.Stderr.Length < 400, $"The diagnostic ran to {run.Stderr.Length} characters.");
+    }
+
+    /// <summary>
+    /// A server that echoes the bearer token into a problem document still
+    /// cannot put it in a CI log through the CLI.
+    /// </summary>
+    [Fact]
+    public async Task AProblemThatEchoesTheTokenIsRedacted()
+    {
+        string key = CliHarness.IssuedKey();
+        string body = "{\"title\":\"Bad " + key + "\",\"detail\":\"" + key + "\",\"type\":\"" + key + "\"}";
+
+        CliRun run = await CliHarness.RunAsync(
+            CliHarness.Environment(key),
+            StubHandler.Answer(HttpStatusCode.Forbidden, body, "application/problem+json"),
+            CliHarness.Get());
+
+        Assert.Equal(105, run.ExitCode);
+        Assert.Contains("Bad [redacted]", run.Stderr, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task AnInterruptDuringTheRequestExits115WithNothingWritten()
+    {
+        string key = CliHarness.IssuedKey();
+        using CliInterrupt interrupt = new();
+        StubHandler stub = new(async (_, cancellationToken) =>
+        {
+            interrupt.Raise();
+            await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+            throw new InvalidOperationException("The interrupt did not cancel the request.");
+        });
+
+        CliRun run = await CliHarness.RunAsync(
+            CliHarness.Environment(key),
+            () => stub,
+            null,
+            interrupt,
+            CliHarness.Get());
+
+        Assert.Equal(115, run.ExitCode);
+        Assert.Single(stub.Requests);
+        Assert.Contains("interrupted", run.Stderr, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// The response has fully arrived and parsed, but the interrupt landed
+    /// first, so the value is not written.
+    /// </summary>
+    [Fact]
+    public async Task AnInterruptAfterTheResponseButBeforeTheWriteExits115()
+    {
+        string key = CliHarness.IssuedKey();
+        using CliInterrupt interrupt = new();
+        StubHandler stub = new((_, _) =>
+        {
+            interrupt.Raise();
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(Json.Field("must not appear")),
+            });
+        });
+
+        CliRun run = await CliHarness.RunAsync(
+            CliHarness.Environment(key),
+            () => stub,
+            null,
+            interrupt,
+            CliHarness.Get());
+
+        Assert.Equal(115, run.ExitCode);
+    }
+
+    [Fact]
+    public async Task AnInterruptBeforeTheRequestSendsNothing()
+    {
+        string key = CliHarness.IssuedKey();
+        using CliInterrupt interrupt = new();
+        interrupt.Raise();
+        StubHandler stub = StubHandler.Value("v");
+
+        CliRun run = await CliHarness.RunAsync(
+            CliHarness.Environment(key),
+            () => stub,
+            null,
+            interrupt,
+            CliHarness.Get());
+
+        Assert.Equal(115, run.ExitCode);
+        Assert.Empty(stub.Requests);
+    }
+
+    [Fact]
+    public async Task AnUnanticipatedExceptionInTheRequestPathExits117()
+    {
+        string key = CliHarness.IssuedKey();
+        StubHandler stub = new((_, _) => throw new InvalidOperationException("boom " + key));
+
+        CliRun run = await CliHarness.RunAsync(CliHarness.Environment(key), stub, CliHarness.Get());
+
+        Assert.Equal(117, run.ExitCode);
+        Assert.Equal("vault: internal error (InvalidOperationException)\n", run.Stderr);
+    }
+
+    [Fact]
+    public async Task AnExceptionCreatingTheHandlerExits117()
+    {
+        string key = CliHarness.IssuedKey();
+
+        CliRun run = await CliHarness.RunAsync(
+            CliHarness.Environment(key),
+            () => throw new NotSupportedException(),
+            null,
+            null,
+            CliHarness.Get());
+
+        Assert.Equal(117, run.ExitCode);
+    }
+
+    /// <summary>
+    /// A connection that drops after the headers, part way through the body,
+    /// writes nothing: the value is printed only once it has been read whole.
+    /// </summary>
+    [Fact]
+    public async Task ABodyThatFailsPartWayWritesNothing()
+    {
+        string key = CliHarness.IssuedKey();
+        StubHandler stub = new((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StreamContent(new FailingStream("{\"value\":\"partial-"u8.ToArray())),
+        }));
+
+        CliRun run = await CliHarness.RunAsync(CliHarness.Environment(key), stub, CliHarness.Get());
+
+        Assert.Equal(102, run.ExitCode);
+        Assert.DoesNotContain("partial", run.StdoutText, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(HttpRequestError.NameResolutionError, 102)]
+    [InlineData(HttpRequestError.ConnectionError, 102)]
+    [InlineData(HttpRequestError.SecureConnectionError, 102)]
+    [InlineData(HttpRequestError.ResponseEnded, 102)]
+    [InlineData(HttpRequestError.Unknown, 102)]
+    [InlineData(HttpRequestError.InvalidResponse, 110)]
+    [InlineData(HttpRequestError.HttpProtocolError, 110)]
+    [InlineData(HttpRequestError.ConfigurationLimitExceeded, 110)]
+    public async Task ATransportErrorMapsByItsKind(HttpRequestError error, int expected)
+    {
+        string key = CliHarness.IssuedKey();
+        StubHandler stub = new((_, _) => throw new HttpRequestException(error, "failed for " + key));
+
+        CliRun run = await CliHarness.RunAsync(CliHarness.Environment(key), stub, CliHarness.Get());
+
+        Assert.Equal(expected, run.ExitCode);
+        Assert.NotEqual(104, run.ExitCode);
+        Assert.NotEqual(105, run.ExitCode);
+    }
+
+    private sealed class UnseekableStream(byte[] bytes) : MemoryStream(bytes)
+    {
+        public override bool CanSeek => false;
+    }
+
+    private sealed class FailingStream(byte[] prefix) : Stream
+    {
+        private int position;
+
+        public override bool CanRead => true;
+
+        public override bool CanSeek => false;
+
+        public override bool CanWrite => false;
+
+        public override long Length => throw new NotSupportedException();
+
+        public override long Position
+        {
+            get => throw new NotSupportedException();
+            set => throw new NotSupportedException();
+        }
+
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            if (position < prefix.Length)
+            {
+                int copied = Math.Min(count, prefix.Length - position);
+                Array.Copy(prefix, position, buffer, offset, copied);
+                position += copied;
+                return copied;
+            }
+
+            throw new IOException("The connection was reset.");
+        }
+
+        public override void Flush()
+        {
+            // Nothing is written to a read-only stream.
+        }
+
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+
+        public override void SetLength(long value) => throw new NotSupportedException();
+
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    }
+}

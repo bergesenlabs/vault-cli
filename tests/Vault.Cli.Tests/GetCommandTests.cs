@@ -665,8 +665,10 @@ public sealed class GetCommandTests
     }
 
     /// <summary>
-    /// The response has fully arrived and parsed, but the interrupt landed
-    /// first, so the value is not written.
+    /// The response's headers have arrived and the interrupt lands before its
+    /// body is read, so the read is cancelled and nothing is written. The
+    /// check immediately before the write is held by
+    /// <see cref="AnInterruptAfterTheBodyIsReadButBeforeTheWriteExits115"/>.
     /// </summary>
     [Fact]
     public async Task AnInterruptAfterTheResponseButBeforeTheWriteExits115()
@@ -871,9 +873,6 @@ public sealed class GetCommandTests
     }
 
     /// <summary>
-    /// A body that never ends, counting what was taken from it.
-    /// </summary>
-    /// <summary>
     /// A stdout that takes half of what it is given and then fails, as a
     /// full disk behind a redirect does, raising the interrupt first if given
     /// one.
@@ -917,6 +916,9 @@ public sealed class GetCommandTests
         public override void SetLength(long value) => throw new NotSupportedException();
     }
 
+    /// <summary>
+    /// A body that never ends, counting what was taken from it.
+    /// </summary>
     private sealed class EndlessStream : Stream
     {
         private long bytesRead;

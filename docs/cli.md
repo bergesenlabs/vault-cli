@@ -17,6 +17,8 @@ DB_PASSWORD="$(vault get 3f2a8c1e-5b7d-4e9f-a0c1-2d3e4f5a6b7c/Password)"
 `vault get` either prints the value and exits 0, or prints nothing to stdout,
 one line to stderr, and exits with a code from the table below. It never exits
 0 with an empty value, so a script can rely on `set -e` or on testing `$?`.
+The one thing it cannot promise is about stdout itself failing while the value
+is being written, which "Exit codes" describes.
 
 ## What this release does
 
@@ -201,10 +203,13 @@ The codes are a published interface: a number never changes meaning once
 released, and a new condition takes the lowest of the reserved spares. Every
 failure exits non-zero and writes one line to stderr, and every failure before
 the value is written leaves stdout empty. The write itself is the one step
-that cannot be taken back: if stdout fails part way, such as a full disk
-behind a redirect, the CLI exits 117 and says part of the value may have
-reached it. The table is ADR 0015's, with the commands in this release that
-raise each code; a test holds the two tables to the same codes and meanings.
+that cannot be taken back. A write error the platform reports, such as a full
+disk behind a redirect, exits 117 and says part of the value may have reached
+stdout, so delete what a redirect captured when a run exits 117. A reader that
+closes the pipe early is not reported at all: .NET treats a closed pipe as a
+completed write, so the CLI exits 0 having written into a pipe nobody read.
+The table is ADR 0015's, with the commands in this release that raise each
+code; a test holds the two tables to the same codes and meanings.
 
 | Code | Meaning | Raised by |
 | --- | --- | --- |
@@ -226,7 +231,7 @@ raise each code; a test holds the two tables to the same codes and meanings.
 | 114 | Child could not be started: not found or not executable | nothing yet: `vault run`, #256 |
 | 115 | Interrupted before any child was started | `vault get`, on Ctrl+C or `SIGTERM` before the value is written |
 | 116 | Delivery to the child failed after it started; the child is terminated | nothing yet: `vault run`, #256 |
-| 117 | Internal error in the CLI; a started child is terminated | `vault get` |
+| 117 | Internal error in the CLI; a started child is terminated | `vault get`, including a write error on stdout part way through the value |
 | 118 to 124 | Reserved: never raised by this release, and kept for new conditions | nothing yet |
 | 125 | The child ran and exited with a status from 100 to 125 | nothing yet: `vault run`, #256 |
 

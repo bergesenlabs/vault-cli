@@ -6,8 +6,10 @@ namespace Vault.Cli;
 /// <remarks>
 /// A script branches on these from the first release, so a number never
 /// changes meaning once released and a new condition takes the lowest spare,
-/// 118 to 124. Every failure exits with one of these and writes nothing to
-/// stdout. The codes only later commands raise are listed too, because the
+/// 118 to 124. Every failure exits with one of these, and every failure
+/// before the value is written leaves stdout empty; stdout itself failing
+/// during the write is the one case that cannot, and it exits 117. The codes
+/// only later commands raise are listed too, because the
 /// table in <c>docs/cli.md</c> is held equal to this enum and to the ADR.
 /// </remarks>
 internal enum CliExitCode

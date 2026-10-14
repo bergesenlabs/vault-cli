@@ -2,9 +2,11 @@ namespace Vault.Cli;
 
 /// <summary>
 /// The one path an interrupt takes. <c>Program</c> raises it from the
-/// <c>SIGINT</c> (Ctrl+C) and <c>SIGTERM</c> handlers, and the request and
-/// the write observe it, so an interrupt before the value is written exits
-/// 115 with nothing on stdout.
+/// <c>SIGINT</c> (Ctrl+C) and <c>SIGTERM</c> handlers. The request observes
+/// it through its cancellation token, and the run checks it once more
+/// immediately before the write, so an interrupt before the value is written
+/// exits 115 with nothing on stdout. Once the write has started, an
+/// interrupt no longer changes the outcome.
 /// </summary>
 internal sealed class CliInterrupt : IDisposable
 {

@@ -1,0 +1,308 @@
+using System.Diagnostics;
+using System.Security.Cryptography.X509Certificates;
+using System.Text;
+
+namespace Vault.Cli.Tests;
+
+/// <summary>
+/// The built CLI run as a process, the way a script runs it. These hold what
+/// only a real process shows: its argument vector, the files it leaves in its
+/// temporary directory, what the runtime does with the proxy variables in its
+/// environment, and what a real <c>SIGTERM</c> does.
+/// </summary>
+/// <remarks>
+/// The child gets a scrubbed environment and a temporary directory of its
+/// own, so nothing inherited from the test host decides the outcome and every
+/// file it creates is visible.
+/// </remarks>
+public sealed class ProcessTests
+{
+    private static readonly TimeSpan ProcessLimit = TimeSpan.FromSeconds(60);
+
+    private static readonly string[] ProxyVariables =
+        ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"];
+
+    /// <summary>
+    /// Each failure path the process can reach without a server it trusts.
+    /// The token is never in the argument vector, never in a file under the
+    /// temporary directory, and never on stderr, and nothing reaches stdout.
+    /// </summary>
+    [Fact]
+    public async Task TheTokenAppearsInNoArgumentFileOrDiagnostic()
+    {
+        string key = CliHarness.IssuedKey();
+        using QuietListener plaintext = new();
+        using X509Certificate2 certificate = TestCertificates.CreateServerCertificate();
+        await using TlsServer untrusted = new(certificate, _ => TlsServer.Json("{\"value\":\"must not\"}"));
+        string reference = $"{CliHarness.EntryId:D}/Password";
+
+        (string Name, int Expected, Dictionary<string, string> Environment, string[] Arguments)[] cases =
+        [
+            ("near-token", 101, Environment(key[..^1], CliHarness.Origin), ["get", reference]),
+            ("key file", 101, With(Environment(key, CliHarness.Origin), ("VAULT_AGENT_KEY_FILE", "/run/secrets/key")), ["get", reference]),
+            ("plaintext", 103, Environment(key, $"http://127.0.0.1:{plaintext.Port}"), ["get", reference]),
+            ("refused", 102, Environment(key, $"https://127.0.0.1:{QuietListener.ClosedPort()}"), ["get", reference]),
+            ("untrusted", 102, Environment(key, untrusted.Origin), ["get", reference]),
+            ("malformed", 100, Environment(key, CliHarness.Origin), ["get", "not-a-reference"]),
+            ("name form", 100, Environment(key, CliHarness.Origin), ["get", "Personal/GitHub/Password"]),
+        ];
+
+        foreach ((string name, int expected, Dictionary<string, string> environment, string[] arguments) in cases)
+        {
+            ProcessRun run = await ProcessRun.StartAsync(environment, arguments);
+
+            Assert.True(expected == run.ExitCode, $"{name}: exited {run.ExitCode}, expected {expected}. {run.Stderr}");
+            Assert.Empty(run.Stdout);
+            Assert.StartsWith("vault: ", run.Stderr, StringComparison.Ordinal);
+            Assert.DoesNotContain(key[..^1], run.Stderr, StringComparison.Ordinal);
+            Assert.DoesNotContain(run.Arguments, argument => argument.Contains(key[..^1], StringComparison.Ordinal));
+            Assert.True(run.TemporaryFiles.Length == 0, $"{name}: left {string.Join(", ", run.TemporaryFiles)}");
+        }
+
+        Assert.False(plaintext.WasConnected, "The plaintext endpoint was contacted.");
+        Assert.All(await untrusted.ConnectionsAsync(), connection => Assert.Equal(0, connection.ApplicationBytes));
+    }
+
+    /// <summary>
+    /// Every proxy variable the .NET default proxy reads points at a
+    /// recording listener, and the request still goes straight to the
+    /// origin. On Linux the origin's certificate is made trusted through
+    /// <c>SSL_CERT_FILE</c>, where the platform reads trust anchors, so the
+    /// request succeeds end to end. Elsewhere the handshake proves the
+    /// connection went to the origin, and the trust failure ends it.
+    /// </summary>
+    [Fact]
+    public async Task TheProxyVariablesAreIgnored()
+    {
+        string key = CliHarness.IssuedKey();
+        using QuietListener proxy = new();
+        using X509Certificate2 certificate = TestCertificates.CreateServerCertificate();
+        await using TlsServer origin = new(certificate, _ => TlsServer.Json("{\"value\":\"direct\"}"));
+        using TemporaryDirectory anchors = new();
+        Dictionary<string, string> environment = Environment(key, origin.Origin);
+        foreach (string variable in ProxyVariables)
+        {
+            environment[variable] = $"http://127.0.0.1:{proxy.Port}";
+        }
+
+        environment["NO_PROXY"] = string.Empty;
+        environment["no_proxy"] = string.Empty;
+        if (OperatingSystem.IsLinux())
+        {
+            string pem = Path.Combine(anchors.Path, "anchor.pem");
+            await File.WriteAllTextAsync(pem, TestCertificates.Pem(certificate));
+            environment["SSL_CERT_FILE"] = pem;
+            environment["SSL_CERT_DIR"] = anchors.Path;
+        }
+
+        ProcessRun run = await ProcessRun.StartAsync(environment, ["get", $"{CliHarness.EntryId:D}/Password"]);
+
+        Assert.False(proxy.WasConnected, "The CLI connected to a proxy named in its environment.");
+        ServedConnection connection = Assert.Single(await origin.ConnectionsAsync());
+        if (OperatingSystem.IsLinux())
+        {
+            Assert.True(run.ExitCode == 0, run.Stderr);
+            Assert.Equal("direct"u8.ToArray(), run.Stdout);
+            Assert.NotNull(connection.RequestHead);
+        }
+        else
+        {
+            Assert.Equal(102, run.ExitCode);
+            Assert.Equal(0, connection.ApplicationBytes);
+        }
+    }
+
+    /// <summary>
+    /// A real <c>SIGTERM</c>, delivered while the request waits on a server
+    /// that never answers, exits 115 with nothing on stdout. While it waits,
+    /// the kernel's copy of its argument vector holds no token. Linux only:
+    /// Windows has neither the signal nor <c>/proc</c>.
+    /// </summary>
+    [Fact]
+    public async Task ATerminationSignalExits115AndTheArgumentVectorHoldsNoToken()
+    {
+        if (!OperatingSystem.IsLinux())
+        {
+            return;
+        }
+
+        string key = CliHarness.IssuedKey();
+        using QuietListener silent = new();
+
+        ProcessRun run = await ProcessRun.StartAsync(
+            Environment(key, $"https://127.0.0.1:{silent.Port}"),
+            ["get", $"{CliHarness.EntryId:D}/Password"],
+            async process =>
+            {
+                Stopwatch waited = Stopwatch.StartNew();
+                while (!silent.WasConnected && waited.Elapsed < TimeSpan.FromSeconds(20))
+                {
+                    await Task.Delay(50);
+                }
+
+                Assert.True(silent.WasConnected, "The CLI never connected.");
+                byte[] commandLine = await File.ReadAllBytesAsync($"/proc/{process.Id}/cmdline");
+                string[] argv = Encoding.UTF8.GetString(commandLine).Split('\0', StringSplitOptions.RemoveEmptyEntries);
+                Assert.Contains(argv, argument => argument.EndsWith("vault.dll", StringComparison.Ordinal));
+                Assert.DoesNotContain(argv, argument => argument.Contains(key, StringComparison.Ordinal));
+
+                using Process kill = Process.Start("kill", ["-TERM", process.Id.ToString(System.Globalization.CultureInfo.InvariantCulture)])!;
+                await kill.WaitForExitAsync();
+            });
+
+        Assert.Equal(115, run.ExitCode);
+        Assert.Empty(run.Stdout);
+        Assert.Contains("interrupted", run.Stderr, StringComparison.Ordinal);
+    }
+
+    private static Dictionary<string, string> Environment(string key, string url)
+    {
+        return new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            [CliCredential.KeyVariable] = key,
+            [CliEndpoint.Variable] = url,
+        };
+    }
+
+    private static Dictionary<string, string> With(
+        Dictionary<string, string> environment,
+        (string Name, string Value) extra)
+    {
+        environment[extra.Name] = extra.Value;
+        return environment;
+    }
+
+    private sealed record ProcessRun(
+        int ExitCode,
+        byte[] Stdout,
+        string Stderr,
+        string[] Arguments,
+        string[] TemporaryFiles)
+    {
+        /// <summary>
+        /// The variables the runtime itself needs to start and to open a
+        /// socket. Nothing else is inherited, so no proxy or credential
+        /// variable from the test host reaches the child.
+        /// </summary>
+        private static readonly string[] Inherited =
+            ["PATH", "SystemRoot", "windir", "SystemDrive", "HOME", "USERPROFILE", "DOTNET_ROOT"];
+
+        public static async Task<ProcessRun> StartAsync(
+            Dictionary<string, string> environment,
+            string[] arguments,
+            Func<Process, Task>? whileRunning = null)
+        {
+            using TemporaryDirectory temporary = new();
+            ProcessStartInfo start = new(DotnetHost())
+            {
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+            };
+            start.ArgumentList.Add(Path.Combine(AppContext.BaseDirectory, "vault.dll"));
+            foreach (string argument in arguments)
+            {
+                start.ArgumentList.Add(argument);
+            }
+
+            start.Environment.Clear();
+            foreach (string name in Inherited)
+            {
+                if (System.Environment.GetEnvironmentVariable(name) is string value)
+                {
+                    start.Environment[name] = value;
+                }
+            }
+
+            start.Environment["TMPDIR"] = temporary.Path;
+            start.Environment["TMP"] = temporary.Path;
+            start.Environment["TEMP"] = temporary.Path;
+            foreach ((string name, string value) in environment)
+            {
+                start.Environment[name] = value;
+            }
+
+            using Process process = Process.Start(start)!;
+            using MemoryStream stdout = new();
+            Task copying = process.StandardOutput.BaseStream.CopyToAsync(stdout);
+            Task<string> stderr = process.StandardError.ReadToEndAsync();
+            try
+            {
+                if (whileRunning is not null)
+                {
+                    await whileRunning(process);
+                }
+
+                await process.WaitForExitAsync().WaitAsync(ProcessLimit);
+                await Task.WhenAll(copying, stderr).WaitAsync(ProcessLimit);
+            }
+            finally
+            {
+                if (!process.HasExited)
+                {
+                    process.Kill(entireProcessTree: true);
+                }
+            }
+
+            return new ProcessRun(
+                process.ExitCode,
+                stdout.ToArray(),
+                await stderr,
+                [.. start.ArgumentList],
+                temporary.NonEmptyFiles());
+        }
+
+        private static string DotnetHost()
+        {
+            if (System.Environment.GetEnvironmentVariable("DOTNET_HOST_PATH") is { Length: > 0 } host
+                && File.Exists(host))
+            {
+                return host;
+            }
+
+            string executable = OperatingSystem.IsWindows() ? "dotnet.exe" : "dotnet";
+            if (System.Environment.GetEnvironmentVariable("DOTNET_ROOT") is { Length: > 0 } root
+                && File.Exists(Path.Combine(root, executable)))
+            {
+                return Path.Combine(root, executable);
+            }
+
+            return executable;
+        }
+    }
+
+    private sealed class TemporaryDirectory : IDisposable
+    {
+        public TemporaryDirectory()
+        {
+            Path = Directory.CreateTempSubdirectory("vault-cli-238-").FullName;
+        }
+
+        public string Path { get; }
+
+        /// <summary>
+        /// Every file left with content. A socket or a pipe the runtime opens
+        /// for diagnostics has no length and is not read, because reading a
+        /// pipe with no writer would block.
+        /// </summary>
+        public string[] NonEmptyFiles()
+        {
+            return [.. Directory
+                .EnumerateFiles(Path, "*", SearchOption.AllDirectories)
+                .Where(file => new FileInfo(file).Length > 0)];
+        }
+
+        public void Dispose()
+        {
+            try
+            {
+                Directory.Delete(Path, recursive: true);
+            }
+            catch (IOException)
+            {
+                // A runtime socket still closing can hold the directory for a
+                // moment; the system's own cleanup takes it from there.
+            }
+        }
+    }
+}

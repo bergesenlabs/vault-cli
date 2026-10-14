@@ -1,0 +1,272 @@
+using System.Diagnostics;
+using System.Net;
+using System.Security.Cryptography.X509Certificates;
+
+namespace Vault.Cli.Tests;
+
+/// <summary>
+/// The transport against real loopback sockets, plain and TLS, with the
+/// CLI's own handler. What these assert is what reaches the wire, which a
+/// stub handler cannot see: a stub replaces the layer that adds the headers,
+/// opens the sockets, and validates the certificate.
+/// </summary>
+public sealed class TransportTests
+{
+    /// <summary>
+    /// The request as written on the wire: the field in one escaped segment,
+    /// and no header but the host, the token, and the user agent, with an
+    /// activity current that would otherwise put trace context on it.
+    /// </summary>
+    [Fact]
+    public async Task TheWireCarriesOneEscapedSegmentAndOnlyTheCliHeaders()
+    {
+        using X509Certificate2 certificate = TestCertificates.CreateServerCertificate();
+        await using TlsServer server = new(certificate, _ => TlsServer.Json("{\"value\":\"wire\"}"));
+        string key = CliHarness.IssuedKey();
+        using ActivityListener listener = ListenToEverything();
+        using ActivitySource source = new("Vault.Cli.Tests");
+        using Activity? activity = source.StartActivity("cli");
+        Assert.NotNull(Activity.Current);
+
+        CliRun run = await CliHarness.RunAsync(
+            CliHarness.Environment(key, (CliEndpoint.Variable, server.Origin)),
+            () => TestCertificates.TrustingHandler(certificate),
+            null,
+            null,
+            CliHarness.Get("API key/prod 100% été"));
+
+        Assert.Equal(0, run.ExitCode);
+        Assert.Equal("wire"u8.ToArray(), run.Stdout);
+        string head = Assert.Single(await server.ConnectionsAsync()).RequestHead!;
+        string[] lines = head.Split("\r\n", StringSplitOptions.RemoveEmptyEntries);
+        Assert.Equal(
+            $"GET /api/v1/entries/{CliHarness.EntryId:D}/fields/API%20key%2Fprod%20100%25%20%C3%A9t%C3%A9 HTTP/1.1",
+            lines[0]);
+        Assert.Equal(
+            ["authorization", "host", "user-agent"],
+            lines[1..].Select(line => line[..line.IndexOf(':', StringComparison.Ordinal)].ToLowerInvariant()).Order(StringComparer.Ordinal));
+        Assert.Contains($"Authorization: Bearer {key}", lines);
+        Assert.Contains($"User-Agent: {CliTransport.UserAgent}", lines);
+    }
+
+    /// <summary>
+    /// The control for the test above: the same server, the same activity,
+    /// and a handler with the default propagator does put trace context on
+    /// the wire, so its absence there is the CLI's doing and not a blind spot.
+    /// </summary>
+    [Fact]
+    public async Task TheWireObservationCanSeeTraceContext()
+    {
+        using X509Certificate2 certificate = TestCertificates.CreateServerCertificate();
+        await using TlsServer server = new(certificate, _ => TlsServer.Json("{\"value\":\"wire\"}"));
+        using ActivityListener listener = ListenToEverything();
+        using ActivitySource source = new("Vault.Cli.Tests");
+        using Activity? activity = source.StartActivity("control");
+        SocketsHttpHandler handler = TestCertificates.TrustingHandler(certificate);
+        handler.ActivityHeadersPropagator = DistributedContextPropagator.CreateDefaultPropagator();
+
+        using HttpClient client = new(handler);
+        using HttpResponseMessage response = await client.GetAsync(new Uri($"{server.Origin}/"));
+
+        string head = Assert.Single(await server.ConnectionsAsync()).RequestHead!;
+        Assert.Contains("traceparent:", head, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Theory]
+    [InlineData("http://127.0.0.1:{0}")]
+    [InlineData("http://localhost:{0}")]
+    public async Task APlaintextEndpointIsRefusedBeforeAnyConnection(string template)
+    {
+        using QuietListener listener = new();
+        string key = CliHarness.IssuedKey();
+
+        CliRun run = await CliHarness.RunAsync(
+            CliHarness.Environment(key, (CliEndpoint.Variable, string.Format(System.Globalization.CultureInfo.InvariantCulture, template, listener.Port))),
+            CliTransport.CreateHandler,
+            null,
+            null,
+            CliHarness.Get());
+
+        Assert.Equal(103, run.ExitCode);
+        Assert.False(listener.WasConnected, "The CLI connected to a plaintext endpoint.");
+    }
+
+    /// <summary>
+    /// A certificate the platform does not trust ends the handshake on the
+    /// client's side, before the request is written, so the server reads no
+    /// application byte and the token was never sent.
+    /// </summary>
+    [Fact]
+    public async Task AnUntrustedCertificateExits102BeforeTheTokenIsSent()
+    {
+        using X509Certificate2 certificate = TestCertificates.CreateServerCertificate();
+        await using TlsServer server = new(certificate, _ => TlsServer.Json("{\"value\":\"must not\"}"));
+        string key = CliHarness.IssuedKey();
+
+        CliRun run = await CliHarness.RunAsync(
+            CliHarness.Environment(key, (CliEndpoint.Variable, server.Origin)),
+            CliTransport.CreateHandler,
+            null,
+            null,
+            CliHarness.Get());
+
+        Assert.Equal(102, run.ExitCode);
+        Assert.Contains("certificate", run.Stderr, StringComparison.Ordinal);
+        ServedConnection connection = Assert.Single(await server.ConnectionsAsync());
+        Assert.Null(connection.RequestHead);
+        Assert.Equal(0, connection.ApplicationBytes);
+    }
+
+    /// <summary>
+    /// The control for the test above: the same server and certificate, with
+    /// the certificate trusted, does receive the request, so "no application
+    /// bytes" is the refusal and not a server that cannot read.
+    /// </summary>
+    [Fact]
+    public async Task ATrustedCertificateReachesTheSameServer()
+    {
+        using X509Certificate2 certificate = TestCertificates.CreateServerCertificate();
+        await using TlsServer server = new(certificate, _ => TlsServer.Json("{\"value\":\"ok\"}"));
+        string key = CliHarness.IssuedKey();
+
+        CliRun run = await CliHarness.RunAsync(
+            CliHarness.Environment(key, (CliEndpoint.Variable, server.Origin)),
+            () => TestCertificates.TrustingHandler(certificate),
+            null,
+            null,
+            CliHarness.Get());
+
+        Assert.Equal(0, run.ExitCode);
+        ServedConnection connection = Assert.Single(await server.ConnectionsAsync());
+        Assert.NotNull(connection.RequestHead);
+        Assert.True(connection.ApplicationBytes > 0);
+    }
+
+    [Theory]
+    [InlineData(301)]
+    [InlineData(302)]
+    [InlineData(303)]
+    [InlineData(307)]
+    [InlineData(308)]
+    public async Task ARedirectExits103AfterOneRequestAndTheTargetSeesNothing(int status)
+    {
+        using X509Certificate2 certificate = TestCertificates.CreateServerCertificate();
+        using QuietListener target = new();
+        string location = $"https://127.0.0.1:{target.Port}/api/v1/entries/{CliHarness.EntryId:D}/fields/Password";
+        await using TlsServer server = new(
+            certificate,
+            _ => TlsServer.Json("{}", status, $"Location: {location}\r\n"));
+        string key = CliHarness.IssuedKey();
+
+        CliRun run = await CliHarness.RunAsync(
+            CliHarness.Environment(key, (CliEndpoint.Variable, server.Origin)),
+            () => TestCertificates.TrustingHandler(certificate),
+            null,
+            null,
+            CliHarness.Get());
+
+        Assert.Equal(103, run.ExitCode);
+        Assert.NotNull(Assert.Single(await server.ConnectionsAsync()).RequestHead);
+        Assert.False(target.WasConnected, "The redirect target was contacted.");
+        Assert.DoesNotContain(target.Port.ToString(System.Globalization.CultureInfo.InvariantCulture), run.Stderr, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task ARefusedConnectionExits102()
+    {
+        await AssertTransportFailure($"https://127.0.0.1:{QuietListener.ClosedPort()}", "could not connect");
+    }
+
+    [Fact]
+    public async Task AnUnresolvableHostExits102()
+    {
+        await AssertTransportFailure("https://vault-cli-238.invalid", "could not be resolved");
+    }
+
+    /// <summary>
+    /// Something that answers on the port but does not speak TLS fails the
+    /// handshake, which is a transport failure and not a server's answer.
+    /// </summary>
+    [Fact]
+    public async Task AHandshakeFailureExits102()
+    {
+        using System.Net.Sockets.TcpListener plain = new(IPAddress.Loopback, 0);
+        plain.Start();
+        int port = ((IPEndPoint)plain.LocalEndpoint).Port;
+        Task answering = Task.Run(async () =>
+        {
+            using System.Net.Sockets.TcpClient client = await plain.AcceptTcpClientAsync();
+            await client.GetStream().WriteAsync("HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n"u8.ToArray());
+        });
+
+        await AssertTransportFailure($"https://127.0.0.1:{port}", "TLS handshake");
+        await answering.WaitAsync(TimeSpan.FromSeconds(10));
+    }
+
+    /// <summary>
+    /// A server that accepts the connection and never answers costs the
+    /// injected budget and no more, and is a transport failure.
+    /// </summary>
+    [Fact]
+    public async Task ATimeoutExits102WithinTheBudget()
+    {
+        using QuietListener silent = new();
+        string key = CliHarness.IssuedKey();
+        Stopwatch elapsed = Stopwatch.StartNew();
+
+        CliRun run = await CliHarness.RunAsync(
+            CliHarness.Environment(key, (CliEndpoint.Variable, $"https://127.0.0.1:{silent.Port}")),
+            CliTransport.CreateHandler,
+            TimeSpan.FromMilliseconds(500),
+            null,
+            CliHarness.Get());
+
+        Assert.Equal(102, run.ExitCode);
+        Assert.Contains("no complete answer within", run.Stderr, StringComparison.Ordinal);
+        Assert.True(silent.WasConnected, "The timeout fired before the CLI connected.");
+        Assert.True(elapsed.Elapsed < TimeSpan.FromSeconds(10), $"The 500ms budget took {elapsed.Elapsed}.");
+    }
+
+    [Fact]
+    public void TheHandlerUsesNoProxyAndFollowsNoRedirect()
+    {
+        using SocketsHttpHandler handler = CliTransport.CreateHandler();
+
+        Assert.False(handler.UseProxy);
+        Assert.Null(handler.Proxy);
+        Assert.False(handler.AllowAutoRedirect);
+        Assert.False(handler.UseCookies);
+        Assert.Null(handler.ActivityHeadersPropagator);
+        Assert.Null(handler.SslOptions.RemoteCertificateValidationCallback);
+        Assert.Null(handler.SslOptions.CertificateChainPolicy);
+        Assert.Equal(TimeSpan.FromSeconds(30), CliTransport.Timeout);
+    }
+
+    private static async Task AssertTransportFailure(string endpoint, string expected)
+    {
+        string key = CliHarness.IssuedKey();
+
+        CliRun run = await CliHarness.RunAsync(
+            CliHarness.Environment(key, (CliEndpoint.Variable, endpoint)),
+            CliTransport.CreateHandler,
+            TimeSpan.FromSeconds(15),
+            null,
+            CliHarness.Get());
+
+        Assert.Equal(102, run.ExitCode);
+        Assert.NotEqual(104, run.ExitCode);
+        Assert.NotEqual(105, run.ExitCode);
+        Assert.Contains(expected, run.Stderr, StringComparison.Ordinal);
+    }
+
+    private static ActivityListener ListenToEverything()
+    {
+        ActivityListener listener = new()
+        {
+            ShouldListenTo = _ => true,
+            Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllDataAndRecorded,
+        };
+        ActivitySource.AddActivityListener(listener);
+        return listener;
+    }
+}

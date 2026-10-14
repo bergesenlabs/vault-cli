@@ -151,12 +151,6 @@ each `%` is written `%%`.
 A field cannot be `.` or `..`, because neither can travel as a path segment.
 No part may be empty or only spaces.
 
-A field whose name contains `/` is sent correctly, as `%2F`, but until #512
-is fixed the server does not decode that escape when it looks the field up. It
-answers 404, so the CLI exits 106, unless the entry also has a field whose name
-holds the literal text `%2F` where the slash would be, which it answers
-instead. Name fields without a slash until then.
-
 **Name references are specified here and not yet resolved.** This release
 parses them fully and refuses them with 100, saying name references are not
 supported yet; #254 resolves them without changing the grammar.

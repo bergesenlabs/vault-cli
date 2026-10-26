@@ -15,10 +15,15 @@ namespace Vault.Cli.Tests;
 /// </summary>
 internal sealed class QuietListener : IDisposable
 {
-    private readonly TcpListener listener = new(IPAddress.Loopback, 0);
+    private readonly TcpListener listener;
 
-    public QuietListener()
+    /// <summary>
+    /// A listener on <paramref name="address"/>, the IPv4 loopback address
+    /// when none is given.
+    /// </summary>
+    public QuietListener(IPAddress? address = null)
     {
+        listener = new TcpListener(address ?? IPAddress.Loopback, 0);
         listener.Start(16);
         Port = ((IPEndPoint)listener.LocalEndpoint).Port;
     }
@@ -51,7 +56,7 @@ internal sealed class QuietListener : IDisposable
 /// <summary>
 /// What one connection to a <see cref="TlsServer"/> showed.
 /// </summary>
-internal sealed record ServedConnection(bool Handshaken, string? RequestHead, int ApplicationBytes);
+internal sealed record ServedConnection(bool Handshaken, string? RequestHead, int ApplicationBytes, int Requests = 0);
 
 /// <summary>
 /// An HTTPS server on a loopback port, small enough to see exactly what
@@ -65,14 +70,22 @@ internal sealed class TlsServer : IAsyncDisposable
     private readonly TcpListener listener = new(IPAddress.Loopback, 0);
     private readonly X509Certificate2 certificate;
     private readonly Func<string, string> respond;
+    private readonly bool keepAlive;
     private readonly List<Task<ServedConnection>> connections = [];
     private readonly CancellationTokenSource stopping = new();
     private readonly Task accepting;
 
-    public TlsServer(X509Certificate2 certificate, Func<string, string> respond)
+    /// <summary>
+    /// A server answering each request head with <paramref name="respond"/>.
+    /// It closes the connection after the first answer, unless
+    /// <paramref name="keepAlive"/>, when it reads and answers further
+    /// requests on the same connection until the client closes it.
+    /// </summary>
+    public TlsServer(X509Certificate2 certificate, Func<string, string> respond, bool keepAlive = false)
     {
         this.certificate = certificate;
         this.respond = respond;
+        this.keepAlive = keepAlive;
         listener.Start(16);
         Port = ((IPEndPoint)listener.LocalEndpoint).Port;
         accepting = AcceptAsync();
@@ -85,10 +98,10 @@ internal sealed class TlsServer : IAsyncDisposable
     /// <summary>
     /// A response with a JSON body, as the field endpoint writes one.
     /// </summary>
-    public static string Json(string body, int status = 200, string extraHeaders = "")
+    public static string Json(string body, int status = 200, string extraHeaders = "", bool close = true)
     {
         return $"HTTP/1.1 {status} X\r\nContent-Type: application/json\r\n{extraHeaders}"
-            + $"Content-Length: {Encoding.UTF8.GetByteCount(body)}\r\nConnection: close\r\n\r\n{body}";
+            + $"Content-Length: {Encoding.UTF8.GetByteCount(body)}\r\n{(close ? "Connection: close\r\n" : string.Empty)}\r\n{body}";
     }
 
     /// <summary>
@@ -150,35 +163,47 @@ internal sealed class TlsServer : IAsyncDisposable
                 return new ServedConnection(false, null, 0);
             }
 
-            List<byte> received = [];
+            string? first = null;
+            int requests = 0;
+            int bytes = 0;
             byte[] buffer = new byte[4096];
-            try
+            while (true)
             {
-                while (!EndsHead(received))
+                List<byte> received = [];
+                try
                 {
-                    int read = await tls.ReadAsync(buffer, limit.Token);
-                    if (read == 0)
+                    while (!EndsHead(received))
                     {
-                        break;
-                    }
+                        int read = await tls.ReadAsync(buffer, limit.Token);
+                        if (read == 0)
+                        {
+                            break;
+                        }
 
-                    received.AddRange(buffer.AsSpan(0, read));
+                        received.AddRange(buffer.AsSpan(0, read));
+                    }
+                }
+                catch (Exception exception) when (exception is AuthenticationException or IOException or OperationCanceledException)
+                {
+                    return new ServedConnection(true, first, bytes + received.Count, requests);
+                }
+
+                if (!EndsHead(received))
+                {
+                    return new ServedConnection(true, first, bytes + received.Count, requests);
+                }
+
+                string head = Encoding.ASCII.GetString([.. received]);
+                first ??= head;
+                requests++;
+                bytes += received.Count;
+                await tls.WriteAsync(Encoding.UTF8.GetBytes(respond(head)), limit.Token);
+                await tls.FlushAsync(limit.Token);
+                if (!keepAlive)
+                {
+                    return new ServedConnection(true, first, bytes, requests);
                 }
             }
-            catch (Exception exception) when (exception is AuthenticationException or IOException or OperationCanceledException)
-            {
-                return new ServedConnection(true, null, received.Count);
-            }
-
-            if (!EndsHead(received))
-            {
-                return new ServedConnection(true, null, received.Count);
-            }
-
-            string head = Encoding.ASCII.GetString([.. received]);
-            await tls.WriteAsync(Encoding.UTF8.GetBytes(respond(head)), limit.Token);
-            await tls.FlushAsync(limit.Token);
-            return new ServedConnection(true, head, received.Count);
         }
     }
 
@@ -220,14 +245,15 @@ internal static class TestCertificates
     }
 
     /// <summary>
-    /// The CLI's own handler, told to trust <paramref name="certificate"/>
-    /// as a root. Everything else about the handler is the production one,
-    /// proxy, redirect, and propagation settings included; only the trust
-    /// anchor differs, and the CLI itself has no way to set one.
+    /// The CLI's own handler, with the proxy the CLI chose, told to trust
+    /// <paramref name="certificate"/> as a root. Everything else about the
+    /// handler is the production one, proxy, redirect, and propagation
+    /// settings included; only the trust anchor differs, and the CLI itself
+    /// has no way to set one.
     /// </summary>
-    public static SocketsHttpHandler TrustingHandler(X509Certificate2 certificate)
+    public static SocketsHttpHandler TrustingHandler(X509Certificate2 certificate, IWebProxy? proxy = null)
     {
-        SocketsHttpHandler handler = CliTransport.CreateHandler();
+        SocketsHttpHandler handler = CliTransport.CreateHandler(proxy);
         X509ChainPolicy policy = new()
         {
             TrustMode = X509ChainTrustMode.CustomRootTrust,

@@ -6,9 +6,10 @@ namespace Vault.Cli;
 /// </summary>
 /// <remarks>
 /// <para>
-/// <c>vault get &lt;reference&gt; [--totp] [--newline] [--url &lt;url&gt;]</c>.
-/// Options may come before or after the command, <c>--url</c> takes its value
-/// as the next argument or after <c>=</c>, and <c>--</c> ends the options so a
+/// <c>vault get &lt;reference&gt; [--totp] [--newline] [--url &lt;url&gt;]
+/// [--key-file &lt;path&gt;]</c>. Options may come before or after the command,
+/// <c>--url</c> and <c>--key-file</c> take their value as the next argument or
+/// after <c>=</c>, and <c>--</c> ends the options so a
 /// reference that starts with <c>-</c> can still be given.
 /// </para>
 /// <para>
@@ -24,7 +25,8 @@ internal sealed record CliArguments(
     string Reference,
     bool Totp,
     bool Newline,
-    string? Url)
+    string? Url,
+    string? KeyFile)
 {
     public const string GetCommand = "get";
 
@@ -32,8 +34,10 @@ internal sealed record CliArguments(
 
     public const string NewlineOption = "--newline";
 
+    public const string KeyFileOption = "--key-file";
+
     public const string Usage =
-        "usage: vault get <reference> [--totp] [--newline] [--url <https-url>]";
+        "usage: vault get <reference> [--totp] [--newline] [--url <https-url>] [--key-file <path>]";
 
     private const string EndOfOptions = "--";
 
@@ -42,6 +46,7 @@ internal sealed record CliArguments(
         ArgumentNullException.ThrowIfNull(arguments);
         List<string> positional = [];
         string? url = null;
+        string? keyFile = null;
         bool totp = false;
         bool newline = false;
         bool optionsEnded = false;
@@ -67,19 +72,12 @@ internal sealed record CliArguments(
             {
                 case CliEndpoint.Option:
                     Once(url is null, name);
-                    if (equals >= 0)
-                    {
-                        url = argument[(equals + 1)..];
-                    }
-                    else if (index + 1 < arguments.Count)
-                    {
-                        url = arguments[++index];
-                    }
-                    else
-                    {
-                        throw Failure($"{name} needs a value");
-                    }
+                    url = Value(arguments, ref index, equals, name);
+                    break;
 
+                case KeyFileOption:
+                    Once(keyFile is null, name);
+                    keyFile = Value(arguments, ref index, equals, name);
                     break;
 
                 case TotpOption:
@@ -112,9 +110,29 @@ internal sealed record CliArguments(
         return positional.Count switch
         {
             1 => throw Failure("vault get needs a reference"),
-            2 => new CliArguments(positional[1], totp, newline, url),
+            2 => new CliArguments(positional[1], totp, newline, url, keyFile),
             _ => throw Failure("vault get takes exactly one reference"),
         };
+    }
+
+    /// <summary>
+    /// An option's value, after <c>=</c> or as the next argument. A value
+    /// after <c>=</c> may be empty, which the option's own rule then judges.
+    /// </summary>
+    private static string Value(IReadOnlyList<string> arguments, ref int index, int equals, string name)
+    {
+        string argument = arguments[index];
+        if (equals >= 0)
+        {
+            return argument[(equals + 1)..];
+        }
+
+        if (index + 1 < arguments.Count)
+        {
+            return arguments[++index];
+        }
+
+        throw Failure($"{name} needs a value");
     }
 
     private static void Flag(int equals, string name)

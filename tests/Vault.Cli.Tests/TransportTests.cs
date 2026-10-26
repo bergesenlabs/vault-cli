@@ -30,7 +30,7 @@ public sealed class TransportTests
 
         CliRun run = await CliHarness.RunAsync(
             CliHarness.Environment(key, (CliEndpoint.Variable, server.Origin)),
-            () => TestCertificates.TrustingHandler(certificate),
+            proxy => TestCertificates.TrustingHandler(certificate, proxy),
             null,
             null,
             CliHarness.Get("API key/prod 100% été"));
@@ -47,6 +47,121 @@ public sealed class TransportTests
             lines[1..].Select(line => line[..line.IndexOf(':', StringComparison.Ordinal)].ToLowerInvariant()).Order(StringComparer.Ordinal));
         Assert.Contains($"Authorization: Bearer {key}", lines);
         Assert.Contains($"User-Agent: {CliTransport.UserAgent}", lines);
+    }
+
+    /// <summary>
+    /// The padded segment for a field named <c>.</c> or <c>..</c> reaches
+    /// the wire as the CLI built it, with no dot-segment removal on the
+    /// client's side, which would send the request to another resource.
+    /// </summary>
+    [Theory]
+    [InlineData(".", "%20.")]
+    [InlineData("..", "%20..")]
+    public async Task ADotFieldTravelsPaddedOnTheWire(string field, string segment)
+    {
+        using X509Certificate2 certificate = TestCertificates.CreateServerCertificate();
+        await using TlsServer server = new(certificate, _ => TlsServer.Json("{\"value\":\"dot\"}"));
+
+        CliRun run = await CliHarness.RunAsync(
+            CliHarness.Environment(CliHarness.IssuedKey(), (CliEndpoint.Variable, server.Origin)),
+            proxy => TestCertificates.TrustingHandler(certificate, proxy),
+            null,
+            null,
+            CliHarness.Get(field));
+
+        Assert.Equal(0, run.ExitCode);
+        string head = Assert.Single(await server.ConnectionsAsync()).RequestHead!;
+        Assert.StartsWith(
+            $"GET /api/v1/entries/{CliHarness.EntryId:D}/fields/{segment} HTTP/1.1\r\n",
+            head,
+            StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// The CLI's retry after a 429 opens a new connection though the endpoint
+    /// kept the first one open: each connection carries one request.
+    /// </summary>
+    [Fact]
+    public async Task ARetryOpensANewConnectionEvenWhenTheEndpointKeepsItOpen()
+    {
+        int answered = 0;
+        using X509Certificate2 certificate = TestCertificates.CreateServerCertificate();
+        await using TlsServer server = new(
+            certificate,
+            _ => Interlocked.Increment(ref answered) == 1
+                ? TlsServer.Json("{}", 429, "Retry-After: 0\r\n", close: false)
+                : TlsServer.Json("{\"value\":\"second\"}", close: false),
+            keepAlive: true);
+
+        CliRun run = await CliHarness.RunAsync(
+            CliHarness.Environment(CliHarness.IssuedKey(), (CliEndpoint.Variable, server.Origin)),
+            proxy => TestCertificates.TrustingHandler(certificate, proxy),
+            null,
+            null,
+            CliHarness.Get());
+
+        Assert.True(run.ExitCode == 0, run.Stderr);
+        ServedConnection[] connections = await server.ConnectionsAsync();
+        Assert.Equal(2, connections.Length);
+        Assert.All(connections, connection => Assert.Equal(1, connection.Requests));
+    }
+
+    /// <summary>
+    /// The control for the test above: the keep-alive server does keep a
+    /// connection open, so the two connections there are the CLI's doing and
+    /// not the server's. A handler that allows reuse sends two requests to it
+    /// on one connection.
+    /// </summary>
+    [Fact]
+    public async Task TheKeepAliveServerKeepsAConnectionForAHandlerThatReuses()
+    {
+        using X509Certificate2 certificate = TestCertificates.CreateServerCertificate();
+        await using TlsServer server = new(
+            certificate,
+            _ => TlsServer.Json("{\"value\":\"v\"}", close: false),
+            keepAlive: true);
+        SocketsHttpHandler handler = TestCertificates.TrustingHandler(certificate);
+        handler.PooledConnectionLifetime = Timeout.InfiniteTimeSpan;
+
+        using (HttpClient client = new(handler))
+        {
+            using HttpResponseMessage first = await client.GetAsync(new Uri($"{server.Origin}/one"));
+            await first.Content.ReadAsByteArrayAsync();
+            using HttpResponseMessage second = await client.GetAsync(new Uri($"{server.Origin}/two"));
+            await second.Content.ReadAsByteArrayAsync();
+        }
+
+        ServedConnection connection = Assert.Single(await server.ConnectionsAsync());
+        Assert.Equal(2, connection.Requests);
+    }
+
+    /// <summary>
+    /// The handler resends a request on a new connection by itself when one
+    /// closes before any byte of a response, and docs/cli.md says so: an
+    /// endpoint that reads every request and closes sees more than one and
+    /// at most four, each carrying the key to the configured origin, which is
+    /// the only server there is. Fewer than two would mean the resend the
+    /// page describes did not happen.
+    /// </summary>
+    [Fact]
+    public async Task TheHandlersOwnResendsAreBoundedAndGoToTheOrigin()
+    {
+        using X509Certificate2 certificate = TestCertificates.CreateServerCertificate();
+        await using TlsServer server = new(certificate, _ => string.Empty);
+        string key = CliHarness.IssuedKey();
+
+        CliRun run = await CliHarness.RunAsync(
+            CliHarness.Environment(key, (CliEndpoint.Variable, server.Origin)),
+            proxy => TestCertificates.TrustingHandler(certificate, proxy),
+            null,
+            null,
+            CliHarness.Get());
+
+        Assert.Equal("vault: the connection to the endpoint failed\n", run.Stderr);
+        Assert.Equal(102, run.ExitCode);
+        ServedConnection[] connections = await server.ConnectionsAsync();
+        Assert.InRange(connections.Length, 2, 4);
+        Assert.All(connections, connection => Assert.Contains($"Authorization: Bearer {key}", connection.RequestHead, StringComparison.Ordinal));
     }
 
     /// <summary>
@@ -72,23 +187,49 @@ public sealed class TransportTests
         Assert.Contains("traceparent:", head, StringComparison.OrdinalIgnoreCase);
     }
 
+    /// <summary>
+    /// Every plaintext loopback form, the IPv6 address included on a
+    /// listener bound to it, is refused before a connection. There is no
+    /// flag that changes this. A host with no IPv6 loopback, such as a
+    /// container on Docker's default network, cannot bind the listener; the
+    /// refusal is still asserted there, against a port nothing listens on,
+    /// and only the observation that nothing connected is lost.
+    /// </summary>
     [Theory]
-    [InlineData("http://127.0.0.1:{0}")]
-    [InlineData("http://localhost:{0}")]
-    public async Task APlaintextEndpointIsRefusedBeforeAnyConnection(string template)
+    [InlineData("http://127.0.0.1:{0}", false)]
+    [InlineData("http://localhost:{0}", false)]
+    [InlineData("http://[::1]:{0}", true)]
+    public async Task APlaintextEndpointIsRefusedBeforeAnyConnection(string template, bool ipv6)
     {
-        using QuietListener listener = new();
+        using QuietListener? listener = Listen(ipv6 ? IPAddress.IPv6Loopback : IPAddress.Loopback);
+        int port = listener?.Port ?? QuietListener.ClosedPort();
         string key = CliHarness.IssuedKey();
 
         CliRun run = await CliHarness.RunAsync(
-            CliHarness.Environment(key, (CliEndpoint.Variable, string.Format(System.Globalization.CultureInfo.InvariantCulture, template, listener.Port))),
+            CliHarness.Environment(key, (CliEndpoint.Variable, string.Format(System.Globalization.CultureInfo.InvariantCulture, template, port))),
             CliTransport.CreateHandler,
             null,
             null,
             CliHarness.Get());
 
         Assert.Equal(103, run.ExitCode);
-        Assert.False(listener.WasConnected, "The CLI connected to a plaintext endpoint.");
+        Assert.False(listener?.WasConnected ?? false, "The CLI connected to a plaintext endpoint.");
+    }
+
+    /// <summary>
+    /// A listener on <paramref name="address"/>, or <see langword="null"/>
+    /// on a host that cannot bind it.
+    /// </summary>
+    private static QuietListener? Listen(IPAddress address)
+    {
+        try
+        {
+            return new QuietListener(address);
+        }
+        catch (System.Net.Sockets.SocketException)
+        {
+            return null;
+        }
     }
 
     /// <summary>
@@ -131,7 +272,7 @@ public sealed class TransportTests
 
         CliRun run = await CliHarness.RunAsync(
             CliHarness.Environment(key, (CliEndpoint.Variable, server.Origin)),
-            () => TestCertificates.TrustingHandler(certificate),
+            proxy => TestCertificates.TrustingHandler(certificate, proxy),
             null,
             null,
             CliHarness.Get());
@@ -160,7 +301,7 @@ public sealed class TransportTests
 
         CliRun run = await CliHarness.RunAsync(
             CliHarness.Environment(key, (CliEndpoint.Variable, server.Origin)),
-            () => TestCertificates.TrustingHandler(certificate),
+            proxy => TestCertificates.TrustingHandler(certificate, proxy),
             null,
             null,
             CliHarness.Get());
@@ -230,7 +371,7 @@ public sealed class TransportTests
     [Fact]
     public void TheHandlerUsesNoProxyAndFollowsNoRedirect()
     {
-        using SocketsHttpHandler handler = CliTransport.CreateHandler();
+        using SocketsHttpHandler handler = CliTransport.CreateHandler(null);
 
         Assert.False(handler.UseProxy);
         Assert.Null(handler.Proxy);
@@ -239,6 +380,8 @@ public sealed class TransportTests
         Assert.Null(handler.ActivityHeadersPropagator);
         Assert.Null(handler.SslOptions.RemoteCertificateValidationCallback);
         Assert.Null(handler.SslOptions.CertificateChainPolicy);
+        Assert.NotNull(handler.PlaintextStreamFilter);
+        Assert.Equal(TimeSpan.Zero, handler.PooledConnectionLifetime);
         Assert.Equal(TimeSpan.FromSeconds(30), CliTransport.Timeout);
     }
 

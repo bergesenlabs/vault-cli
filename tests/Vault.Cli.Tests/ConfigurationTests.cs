@@ -74,7 +74,7 @@ public sealed class ConfigurationTests
 
         Assert.Equal(100, run.ExitCode);
         Assert.DoesNotContain("abbey", run.Stderr, StringComparison.Ordinal);
-        Assert.DoesNotContain("--key", run.Stderr, StringComparison.Ordinal);
+        Assert.DoesNotContain("--key=", run.Stderr, StringComparison.Ordinal);
         Assert.Equal(
             first == "get"
                 ? $"vault: unknown option; {CliArguments.Usage}\n"
@@ -281,18 +281,21 @@ public sealed class ConfigurationTests
         await AssertRefusedBeforeRequest(101, environment);
     }
 
-    [Fact]
-    public async Task AKeyFileIsRefusedAsNotSupportedYet()
+    /// <summary>
+    /// There is no plaintext exception: the flag ADR 0015 once named is an
+    /// unknown option, and a literal loopback address is refused as any
+    /// <c>http://</c> endpoint is, with or without it.
+    /// </summary>
+    [Theory]
+    [InlineData("http://127.0.0.1:8080")]
+    [InlineData("http://[::1]:8080")]
+    [InlineData("https://127.0.0.1:8443")]
+    public async Task ThereIsNoPlaintextLoopbackFlag(string endpoint)
     {
-        CliRun run = await CliHarness.RunAsync(
-            CliHarness.Environment(
-                CliHarness.IssuedKey(),
-                (CliCredential.KeyFileVariable, "/run/secrets/vault-key")),
-            StubHandler.Value("v"),
-            CliHarness.Get());
-
-        Assert.Equal(101, run.ExitCode);
-        Assert.Contains("key files are not supported yet", run.Stderr, StringComparison.Ordinal);
+        await AssertRefusedBeforeRequest(
+            100,
+            CliHarness.Environment(CliHarness.IssuedKey(), (CliEndpoint.Variable, endpoint)),
+            "--allow-loopback-http");
     }
 
     /// <summary>
@@ -346,7 +349,7 @@ public sealed class ConfigurationTests
 
         CliRun run = await CliHarness.RunAsync(
             environment,
-            () =>
+            _ =>
             {
                 created++;
                 return stub;

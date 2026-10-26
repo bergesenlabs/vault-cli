@@ -9,10 +9,13 @@ namespace Vault.Cli;
 /// </summary>
 /// <remarks>
 /// <para>
-/// Exactly one request is sent, whatever comes back. A redirect is not
-/// followed, so the <c>Authorization</c> header never reaches an origin other
-/// than the configured one, and a 429 is reported at once; the bounded retry
-/// arrives in #509.
+/// The CLI sends the request again only after a 429 that
+/// <see cref="RateLimitBudget"/> admits. Underneath, the handler itself
+/// resends it on a new connection, a few times within one attempt, when a
+/// connection closes before any byte of a response; that goes to the same
+/// origin by the same route. A redirect is not followed, so the
+/// <c>Authorization</c> header never reaches an origin other than the
+/// configured one.
 /// </para>
 /// <para>
 /// The body is read in full, up to <see cref="CliTransport.MaximumResponseBytes"/>,
@@ -27,9 +30,22 @@ internal static class RestRequest
 
     private const int ReadChunkBytes = 16 * 1024;
 
+    private const string DotSegmentPadding = "%20";
+
+    /// <summary>
+    /// The field endpoint for one field name, sent as one escaped segment. A
+    /// name that is exactly <c>.</c> or <c>..</c> cannot travel bare, because
+    /// the host removes dot segments, escaped or not, before routing. It is
+    /// sent with one leading space instead, which the server's match ignores
+    /// as it ignores the whitespace around any name (<c>docs/rest-api-v1.md</c>,
+    /// "A field name in the path").
+    /// </summary>
     public static Uri FieldUri(Uri origin, Guid entryId, string fieldName)
     {
-        return Under(origin, $"api/v1/entries/{entryId:D}/fields/{Uri.EscapeDataString(fieldName)}");
+        string segment = fieldName is "." or ".."
+            ? DotSegmentPadding + fieldName
+            : Uri.EscapeDataString(fieldName);
+        return Under(origin, $"api/v1/entries/{entryId:D}/fields/{segment}");
     }
 
     public static Uri TotpUri(Uri origin, Guid entryId)
@@ -57,12 +73,59 @@ internal static class RestRequest
         };
     }
 
+    /// <summary>
+    /// Sends the read and returns the body of its <c>200</c>.
+    /// <paramref name="proxyVariable"/> names the variable of the proxy the
+    /// request goes through, or is <see langword="null"/> when it goes
+    /// direct, so that a failure to reach the proxy is reported as one rather
+    /// than as a failure to reach the endpoint.
+    /// </summary>
     public static async Task<byte[]> SendAsync(
         HttpMessageHandler handler,
         Uri requestUri,
         string token,
         CliInterrupt interrupt,
-        TimeSpan timeout)
+        TimeSpan timeout,
+        RateLimitBudget budget,
+        string? proxyVariable)
+    {
+        ArgumentNullException.ThrowIfNull(budget);
+        for (int attempt = 1; ; attempt++)
+        {
+            Attempt answer = await AttemptAsync(handler, requestUri, token, interrupt, timeout, proxyVariable);
+            if (answer.Body is not null)
+            {
+                return answer.Body;
+            }
+
+            if (!budget.TryAdmit(attempt, answer.RetryAfter, out TimeSpan delay, out string reason))
+            {
+                throw new CliFailure(answer.RateLimited!.Code, $"{answer.RateLimited.Message}; {reason}");
+            }
+
+            await budget.WaitAsync(delay, interrupt.Token);
+        }
+    }
+
+    public static CliFailure Interrupted()
+    {
+        return new CliFailure(
+            CliExitCode.Interrupted,
+            "interrupted before the value was written");
+    }
+
+    /// <summary>
+    /// One attempt, with its own deadline: the body of a 200, or a 429 with
+    /// the refusal it would be reported as and the wait it asked for. Every
+    /// other outcome throws the failure it maps to.
+    /// </summary>
+    private static async Task<Attempt> AttemptAsync(
+        HttpMessageHandler handler,
+        Uri requestUri,
+        string token,
+        CliInterrupt interrupt,
+        TimeSpan timeout,
+        string? proxyVariable)
     {
         using CancellationTokenSource deadline = new(timeout);
         using CancellationTokenSource linked = CancellationTokenSource.CreateLinkedTokenSource(
@@ -72,12 +135,25 @@ internal static class RestRequest
         using HttpRequestMessage request = new(HttpMethod.Get, requestUri);
         request.Headers.Authorization = new AuthenticationHeaderValue(BearerScheme, token);
         request.Headers.TryAddWithoutValidation("User-Agent", CliTransport.UserAgent);
+        EndpointReach? reach = CliTransport.ReachOf(handler);
+        reach?.Reset();
+        bool responded = false;
 
         try
         {
             using HttpResponseMessage response = await invoker.SendAsync(request, linked.Token);
+            responded = true;
             int status = (int)response.StatusCode;
             CliExitCode code = ForStatus(status);
+            if (code == CliExitCode.RateLimited)
+            {
+                RetryConditionHeaderValue? retryAfter = response.Headers.RetryAfter;
+                return new Attempt(
+                    null,
+                    await RefusalAsync(response, status, code, token, linked.Token),
+                    retryAfter);
+            }
+
             if (code != CliExitCode.Success)
             {
                 throw await RefusalAsync(response, status, code, token, linked.Token);
@@ -88,7 +164,7 @@ internal static class RestRequest
             // before its body is read, so it cannot hold the CLI for the
             // budget and then be reported as a network failure.
             return IsJson(response.Content.Headers.ContentType)
-                ? await ReadBodyAsync(response, linked.Token)
+                ? new Attempt(await ReadBodyAsync(response, linked.Token), null, null)
                 : throw new CliFailure(
                     CliExitCode.ServerOrProtocol,
                     "the server answered with something other than JSON; is the endpoint a Vault server?");
@@ -101,23 +177,28 @@ internal static class RestRequest
         }
         catch (HttpRequestException exception)
         {
-            throw Transport(exception.HttpRequestError);
+            throw Transport(exception.HttpRequestError, proxyVariable, BeforeEndpoint());
         }
         catch (HttpIOException exception)
         {
-            throw Transport(exception.HttpRequestError);
+            throw Transport(exception.HttpRequestError, proxyVariable, BeforeEndpoint());
         }
         catch (IOException)
         {
-            throw Transport(HttpRequestError.Unknown);
+            throw Transport(HttpRequestError.Unknown, proxyVariable, BeforeEndpoint());
         }
-    }
 
-    public static CliFailure Interrupted()
-    {
-        return new CliFailure(
-            CliExitCode.Interrupted,
-            "interrupted before the value was written");
+        // Whether the failure came before anything reached the endpoint
+        // through the proxy: no response arrived, and the newest connection,
+        // the one the request failed on, did not get past its tunnel. An
+        // earlier connection, in this attempt or another, proves nothing
+        // about that one.
+        bool BeforeEndpoint()
+        {
+            return proxyVariable is not null
+                && !responded
+                && !(reach?.Reached ?? false);
+        }
     }
 
     private static bool IsJson(MediaTypeHeaderValue? contentType)
@@ -130,28 +211,54 @@ internal static class RestRequest
         return new Uri(origin.AbsoluteUri + relative, UriKind.Absolute);
     }
 
-    private static CliFailure Transport(HttpRequestError error)
+    /// <summary>
+    /// The failure a transport error maps to. Through a <c>CONNECT</c>
+    /// tunnel, a connection or name-resolution failure is the proxy's,
+    /// because the proxy resolves and reaches the endpoint itself and reports
+    /// its own failure to as a refused tunnel. So those name the proxy, by
+    /// its variable and never its value, which may carry a password.
+    /// </summary>
+    /// <remarks>
+    /// A reply that is not valid HTTP is the server's, 110, once the endpoint
+    /// has been reached, directly or through the proxy's tunnel. Before that,
+    /// through a proxy, it can only be the proxy's: the handler reports a
+    /// <c>CONNECT</c> answered by something that is not an HTTP proxy, such
+    /// as a TLS port or an SSH banner, exactly as it reports a malformed
+    /// response from the endpoint. So it is 102 and names the proxy, and so is
+    /// a reply that ends early at that point, which is how a short non-HTTP
+    /// answer ends on some platforms. <paramref name="beforeEndpoint"/> says
+    /// which side of that line the failure fell.
+    /// </remarks>
+    private static CliFailure Transport(HttpRequestError error, string? proxyVariable, bool beforeEndpoint)
     {
-        return error switch
+        bool malformed = error is HttpRequestError.InvalidResponse
+            or HttpRequestError.HttpProtocolError
+            or HttpRequestError.ConfigurationLimitExceeded;
+        if (malformed && !beforeEndpoint)
         {
-            HttpRequestError.InvalidResponse
-                or HttpRequestError.HttpProtocolError
-                or HttpRequestError.ConfigurationLimitExceeded => new CliFailure(
-                    CliExitCode.ServerOrProtocol,
-                    "the server's response was not valid HTTP"),
-            HttpRequestError.NameResolutionError => new CliFailure(
-                CliExitCode.Transport,
-                "the endpoint's host name could not be resolved"),
-            HttpRequestError.SecureConnectionError => new CliFailure(
-                CliExitCode.Transport,
-                "the TLS handshake failed, or the server's certificate is not trusted"),
-            HttpRequestError.ConnectionError => new CliFailure(
-                CliExitCode.Transport,
-                "could not connect to the endpoint"),
-            _ => new CliFailure(
-                CliExitCode.Transport,
-                "the connection to the endpoint failed"),
-        };
+            return new CliFailure(
+                CliExitCode.ServerOrProtocol,
+                "the server's response was not valid HTTP");
+        }
+
+        string proxy = $"the proxy {proxyVariable} names";
+        return new CliFailure(CliExitCode.Transport, (error, proxyVariable) switch
+        {
+            _ when beforeEndpoint && (malformed || error == HttpRequestError.ResponseEnded) =>
+                $"no complete HTTP response came back through {proxy}; check that it names an HTTP proxy,"
+                    + " not a TLS or other port",
+            (HttpRequestError.NameResolutionError, null) => "the endpoint's host name could not be resolved",
+            (HttpRequestError.NameResolutionError, _) => $"the host name of {proxy} could not be resolved",
+            (HttpRequestError.SecureConnectionError, null) => "the TLS handshake failed, or the server's certificate is not trusted",
+            (HttpRequestError.SecureConnectionError, _) =>
+                $"the TLS handshake through {proxy} failed: the endpoint's certificate, or one the proxy"
+                    + " presented in its place, is not trusted, or the proxy's own TLS failed",
+            (HttpRequestError.ProxyTunnelError, _) => $"{proxy} did not open a tunnel to the endpoint",
+            (HttpRequestError.ConnectionError, null) => "could not connect to the endpoint",
+            (HttpRequestError.ConnectionError, _) => $"could not connect to {proxy}",
+            (_, null) => "the connection to the endpoint failed",
+            _ => $"the connection to the endpoint through {proxy} failed",
+        });
     }
 
     private static async Task<CliFailure> RefusalAsync(
@@ -224,4 +331,10 @@ internal static class RestRequest
             CliExitCode.ServerOrProtocol,
             "the server's response is larger than any Vault response");
     }
+
+    /// <summary>
+    /// What one attempt produced: a body, or a 429's refusal and the wait it
+    /// asked for.
+    /// </summary>
+    private sealed record Attempt(byte[]? Body, CliFailure? RateLimited, RetryConditionHeaderValue? RetryAfter);
 }

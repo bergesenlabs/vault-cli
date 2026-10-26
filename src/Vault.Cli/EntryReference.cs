@@ -147,12 +147,6 @@ internal sealed record EntryReference
 
         int entryParts = totp ? parts.Length : parts.Length - 1;
         string? field = totp ? null : parts[^1];
-        if (field is "." or "..")
-        {
-            error = "a field name cannot be . or .., because neither can be sent as a path segment";
-            return false;
-        }
-
         switch (entryParts)
         {
             case 1:

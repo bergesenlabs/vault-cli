@@ -4,7 +4,8 @@ namespace Vault.Cli;
 
 /// <summary>
 /// The process entry point: real streams, the real environment, the real
-/// handler, and the signal handlers that raise <see cref="CliInterrupt"/>.
+/// handler, file system, and clock, and the signal handlers that raise
+/// <see cref="CliInterrupt"/>.
 /// </summary>
 internal static class Program
 {
@@ -23,7 +24,9 @@ internal static class Program
                 Console.Error,
                 interrupt,
                 CliTransport.CreateHandler,
-                CliTransport.Timeout));
+                CliTransport.Timeout,
+                KeyFileSystem.Platform,
+                TimeProvider.System));
         }
 #pragma warning disable CA1031 // Even a failure setting up the streams exits 117, not with a runtime crash status.
         catch (Exception exception)

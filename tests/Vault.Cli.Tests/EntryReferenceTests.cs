@@ -119,7 +119,6 @@ public sealed class EntryReferenceTests
     [InlineData("//")]
     [InlineData(" /Password")]
     [InlineData("3f2a8c1e-5b7d-4e9f-a0c1-2d3e4f5a6b7c/ ")]
-    [InlineData("3f2a8c1e-5b7d-4e9f-a0c1-2d3e4f5a6b7c/.")]
     [InlineData("3f2a8c1e-5b7d-4e9f-a0c1-2d3e4f5a6b7c")]
     [InlineData("3f2a8c1e-5b7d-4e9f-a0c1-2d3e4f5a6b7")]
     [InlineData("3f2a8c1e-5b7d-4e9f-a0c1-2d3e4f5a6b7c0/Password")]
@@ -235,8 +234,7 @@ public sealed class EntryReferenceTests
                     field),
             };
 
-            if (field is "." or ".."
-                || new[] { reference.Vault, reference.Collection, reference.Title, field }
+            if (new[] { reference.Vault, reference.Collection, reference.Title, field }
                     .Any(part => part is not null && string.IsNullOrWhiteSpace(part)))
             {
                 continue;

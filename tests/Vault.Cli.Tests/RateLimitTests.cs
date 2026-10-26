@@ -225,13 +225,25 @@ public sealed class RateLimitTests
     /// <summary>
     /// Each attempt has its own deadline, and a 429's wait is not spent from
     /// it. On the real clock, a one-second wait inside a half-second deadline
-    /// still ends in the value: had the deadline covered the whole request,
-    /// the second attempt would start with nothing left and exit 102.
+    /// still ends in the value, though the second answer takes 300 ms and
+    /// gives up when its deadline does: had the deadline covered the whole
+    /// request, or been charged with the wait, the second attempt would have
+    /// too little left and exit 102.
     /// </summary>
     [Fact]
     public async Task TheWaitIsNotSpentFromTheAttemptDeadline()
     {
-        StubHandler stub = Sequence(Limited(TimeSpan.FromSeconds(1)), Value("in time"));
+        int answered = 0;
+        StubHandler stub = new(async (_, cancellationToken) =>
+        {
+            if (Interlocked.Increment(ref answered) == 1)
+            {
+                return Limited(TimeSpan.FromSeconds(1))();
+            }
+
+            await Task.Delay(TimeSpan.FromMilliseconds(300), cancellationToken);
+            return Value("in time")();
+        });
 
         CliRun run = await CliHarness.RunAsync(
             CliHarness.Environment(CliHarness.IssuedKey()),

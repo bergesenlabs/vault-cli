@@ -19,7 +19,8 @@ internal static class CliEndpoint
     /// <summary>
     /// Resolves the endpoint to its origin, with the path <c>/</c>.
     /// Usage errors are 100, and an <c>http://</c> endpoint is 103, before
-    /// any socket is opened. The literal-loopback exception arrives in #509.
+    /// any socket is opened, a loopback address included: there is no
+    /// plaintext exception (ADR 0015, note of 2026-10-26).
     /// </summary>
     public static Uri Resolve(string? option, string? variable)
     {

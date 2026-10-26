@@ -18,6 +18,12 @@
     It references neither Vault.Core nor Vault.Web. The CLI is a client of the
     REST v1 wire contract, and nothing on the server side belongs in a binary
     that is copied onto CI runners.
+
+    AllowUnsafeBlocks is there for the LibraryImport source generator, whose
+    generated marshalling stubs are unsafe code. The key-file checks call
+    statx and geteuid through it (ADR 0015, "Key-file preconditions"), which
+    is AOT safe and adds no package. The project's own code has no unsafe
+    block.
   -->
   <PropertyGroup>
     <OutputType>Exe</OutputType>
@@ -25,6 +31,7 @@
     <RootNamespace>Vault.Cli</RootNamespace>
     <Version>0.1.0</Version>
     <IsAotCompatible>true</IsAotCompatible>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
 
   <ItemGroup>

@@ -9,10 +9,10 @@ namespace Vault.Cli;
 /// </summary>
 /// <remarks>
 /// <para>
-/// Exactly one request is sent, whatever comes back. A redirect is not
-/// followed, so the <c>Authorization</c> header never reaches an origin other
-/// than the configured one, and a 429 is reported at once; the bounded retry
-/// arrives in #509.
+/// One request is sent, and sent again only after a 429 that
+/// <see cref="RateLimitBudget"/> admits. A redirect is not followed, so the
+/// <c>Authorization</c> header never reaches an origin other than the
+/// configured one.
 /// </para>
 /// <para>
 /// The body is read in full, up to <see cref="CliTransport.MaximumResponseBytes"/>,
@@ -27,9 +27,22 @@ internal static class RestRequest
 
     private const int ReadChunkBytes = 16 * 1024;
 
+    private const string DotSegmentPadding = "%20";
+
+    /// <summary>
+    /// The field endpoint for one field name, sent as one escaped segment. A
+    /// name that is exactly <c>.</c> or <c>..</c> cannot travel bare, because
+    /// the host removes dot segments, escaped or not, before routing. It is
+    /// sent with one leading space instead, which the server's match ignores
+    /// as it ignores the whitespace around any name (<c>docs/rest-api-v1.md</c>,
+    /// "A field name in the path").
+    /// </summary>
     public static Uri FieldUri(Uri origin, Guid entryId, string fieldName)
     {
-        return Under(origin, $"api/v1/entries/{entryId:D}/fields/{Uri.EscapeDataString(fieldName)}");
+        string segment = fieldName is "." or ".."
+            ? DotSegmentPadding + fieldName
+            : Uri.EscapeDataString(fieldName);
+        return Under(origin, $"api/v1/entries/{entryId:D}/fields/{segment}");
     }
 
     public static Uri TotpUri(Uri origin, Guid entryId)
@@ -62,6 +75,44 @@ internal static class RestRequest
         Uri requestUri,
         string token,
         CliInterrupt interrupt,
+        TimeSpan timeout,
+        RateLimitBudget budget)
+    {
+        ArgumentNullException.ThrowIfNull(budget);
+        for (int attempt = 1; ; attempt++)
+        {
+            Attempt answer = await AttemptAsync(handler, requestUri, token, interrupt, timeout);
+            if (answer.Body is not null)
+            {
+                return answer.Body;
+            }
+
+            if (!budget.TryAdmit(attempt, answer.RetryAfter, out TimeSpan delay, out string reason))
+            {
+                throw new CliFailure(answer.RateLimited!.Code, $"{answer.RateLimited.Message}; {reason}");
+            }
+
+            await budget.WaitAsync(delay, interrupt.Token);
+        }
+    }
+
+    public static CliFailure Interrupted()
+    {
+        return new CliFailure(
+            CliExitCode.Interrupted,
+            "interrupted before the value was written");
+    }
+
+    /// <summary>
+    /// One attempt, with its own deadline: the body of a 200, or a 429 with
+    /// the refusal it would be reported as and the wait it asked for. Every
+    /// other outcome throws the failure it maps to.
+    /// </summary>
+    private static async Task<Attempt> AttemptAsync(
+        HttpMessageHandler handler,
+        Uri requestUri,
+        string token,
+        CliInterrupt interrupt,
         TimeSpan timeout)
     {
         using CancellationTokenSource deadline = new(timeout);
@@ -78,6 +129,15 @@ internal static class RestRequest
             using HttpResponseMessage response = await invoker.SendAsync(request, linked.Token);
             int status = (int)response.StatusCode;
             CliExitCode code = ForStatus(status);
+            if (code == CliExitCode.RateLimited)
+            {
+                RetryConditionHeaderValue? retryAfter = response.Headers.RetryAfter;
+                return new Attempt(
+                    null,
+                    await RefusalAsync(response, status, code, token, linked.Token),
+                    retryAfter);
+            }
+
             if (code != CliExitCode.Success)
             {
                 throw await RefusalAsync(response, status, code, token, linked.Token);
@@ -88,7 +148,7 @@ internal static class RestRequest
             // before its body is read, so it cannot hold the CLI for the
             // budget and then be reported as a network failure.
             return IsJson(response.Content.Headers.ContentType)
-                ? await ReadBodyAsync(response, linked.Token)
+                ? new Attempt(await ReadBodyAsync(response, linked.Token), null, null)
                 : throw new CliFailure(
                     CliExitCode.ServerOrProtocol,
                     "the server answered with something other than JSON; is the endpoint a Vault server?");
@@ -111,13 +171,6 @@ internal static class RestRequest
         {
             throw Transport(HttpRequestError.Unknown);
         }
-    }
-
-    public static CliFailure Interrupted()
-    {
-        return new CliFailure(
-            CliExitCode.Interrupted,
-            "interrupted before the value was written");
     }
 
     private static bool IsJson(MediaTypeHeaderValue? contentType)
@@ -145,6 +198,9 @@ internal static class RestRequest
             HttpRequestError.SecureConnectionError => new CliFailure(
                 CliExitCode.Transport,
                 "the TLS handshake failed, or the server's certificate is not trusted"),
+            HttpRequestError.ProxyTunnelError => new CliFailure(
+                CliExitCode.Transport,
+                "the proxy did not open a tunnel to the endpoint"),
             HttpRequestError.ConnectionError => new CliFailure(
                 CliExitCode.Transport,
                 "could not connect to the endpoint"),
@@ -224,4 +280,10 @@ internal static class RestRequest
             CliExitCode.ServerOrProtocol,
             "the server's response is larger than any Vault response");
     }
+
+    /// <summary>
+    /// What one attempt produced: a body, or a 429's refusal and the wait it
+    /// asked for.
+    /// </summary>
+    private sealed record Attempt(byte[]? Body, CliFailure? RateLimited, RetryConditionHeaderValue? RetryAfter);
 }

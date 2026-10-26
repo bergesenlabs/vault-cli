@@ -201,21 +201,29 @@ public sealed class GetCommandTests
     }
 
     /// <summary>
-    /// A 429 is reported at once. The bounded retry arrives in #509; until
-    /// then a second attempt would be a retry nobody bounded.
+    /// A field named <c>.</c> or <c>..</c> is asked for by that name, and
+    /// travels padded with one leading space, because the bare segment would
+    /// be removed by the server's host before routing. A name that merely
+    /// contains dots travels as it is.
     /// </summary>
-    [Fact]
-    public async Task ARateLimitIsNotRetried()
+    [Theory]
+    [InlineData(".", "/fields/%20.")]
+    [InlineData("..", "/fields/%20..")]
+    [InlineData("...", "/fields/...")]
+    [InlineData(". ", "/fields/.%20")]
+    [InlineData("a.b", "/fields/a.b")]
+    [InlineData("./x", "/fields/.%2Fx")]
+    public async Task ADotFieldIsReadByItsName(string field, string expectedPath)
     {
-        string key = CliHarness.IssuedKey();
-        StubHandler stub = StubHandler.Answer(
-            HttpStatusCode.TooManyRequests,
-            configure: response => response.Headers.RetryAfter = new System.Net.Http.Headers.RetryConditionHeaderValue(TimeSpan.FromSeconds(1)));
+        StubHandler stub = StubHandler.Value("dotted");
 
-        CliRun run = await CliHarness.RunAsync(CliHarness.Environment(key), stub, CliHarness.Get());
+        CliRun run = await CliHarness.RunAsync(
+            CliHarness.Environment(CliHarness.IssuedKey()),
+            stub,
+            CliHarness.Get(field));
 
-        Assert.Equal(109, run.ExitCode);
-        Assert.Single(stub.Requests);
+        Assert.Equal(0, run.ExitCode);
+        Assert.EndsWith(expectedPath, Assert.Single(stub.Requests).Uri.AbsoluteUri, StringComparison.Ordinal);
     }
 
     [Theory]
@@ -352,7 +360,7 @@ public sealed class GetCommandTests
 
         CliRun run = await CliHarness.RunAsync(
             CliHarness.Environment(key),
-            () => stub,
+            _ => stub,
             TimeSpan.FromSeconds(5),
             null,
             CliHarness.Get());
@@ -399,7 +407,7 @@ public sealed class GetCommandTests
 
         CliRun run = await CliHarness.RunAsync(
             CliHarness.Environment(key),
-            () => stub,
+            _ => stub,
             TimeSpan.FromMilliseconds(500),
             null,
             CliHarness.Get());
@@ -468,7 +476,7 @@ public sealed class GetCommandTests
 
         CliRun run = await CliHarness.RunAsync(
             CliHarness.Environment(key),
-            () => stub,
+            _ => stub,
             null,
             interrupt,
             CliHarness.Get());
@@ -494,7 +502,7 @@ public sealed class GetCommandTests
 
         CliRun run = await CliHarness.RunAsync(
             CliHarness.Environment(key),
-            () => stub,
+            _ => stub,
             null,
             interrupt,
             CliHarness.Get());
@@ -654,7 +662,7 @@ public sealed class GetCommandTests
 
         CliRun run = await CliHarness.RunAsync(
             CliHarness.Environment(key),
-            () => stub,
+            _ => stub,
             null,
             interrupt,
             CliHarness.Get());
@@ -686,7 +694,7 @@ public sealed class GetCommandTests
 
         CliRun run = await CliHarness.RunAsync(
             CliHarness.Environment(key),
-            () => stub,
+            _ => stub,
             null,
             interrupt,
             CliHarness.Get());
@@ -713,7 +721,7 @@ public sealed class GetCommandTests
 
         CliRun run = await CliHarness.RunAsync(
             CliHarness.Environment(key),
-            () => stub,
+            _ => stub,
             null,
             interrupt,
             CliHarness.Get());
@@ -796,7 +804,7 @@ public sealed class GetCommandTests
 
         CliRun run = await CliHarness.RunAsync(
             CliHarness.Environment(key),
-            () => stub,
+            _ => stub,
             null,
             interrupt,
             CliHarness.Get());
@@ -824,7 +832,7 @@ public sealed class GetCommandTests
 
         CliRun run = await CliHarness.RunAsync(
             CliHarness.Environment(key),
-            () => throw new NotSupportedException(),
+            _ => throw new NotSupportedException(),
             null,
             null,
             CliHarness.Get());

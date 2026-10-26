@@ -30,7 +30,7 @@ public sealed class TransportTests
 
         CliRun run = await CliHarness.RunAsync(
             CliHarness.Environment(key, (CliEndpoint.Variable, server.Origin)),
-            () => TestCertificates.TrustingHandler(certificate),
+            proxy => TestCertificates.TrustingHandler(certificate, proxy),
             null,
             null,
             CliHarness.Get("API key/prod 100% été"));
@@ -47,6 +47,34 @@ public sealed class TransportTests
             lines[1..].Select(line => line[..line.IndexOf(':', StringComparison.Ordinal)].ToLowerInvariant()).Order(StringComparer.Ordinal));
         Assert.Contains($"Authorization: Bearer {key}", lines);
         Assert.Contains($"User-Agent: {CliTransport.UserAgent}", lines);
+    }
+
+    /// <summary>
+    /// The padded segment for a field named <c>.</c> or <c>..</c> reaches
+    /// the wire as the CLI built it, with no dot-segment removal on the
+    /// client's side, which would send the request to another resource.
+    /// </summary>
+    [Theory]
+    [InlineData(".", "%20.")]
+    [InlineData("..", "%20..")]
+    public async Task ADotFieldTravelsPaddedOnTheWire(string field, string segment)
+    {
+        using X509Certificate2 certificate = TestCertificates.CreateServerCertificate();
+        await using TlsServer server = new(certificate, _ => TlsServer.Json("{\"value\":\"dot\"}"));
+
+        CliRun run = await CliHarness.RunAsync(
+            CliHarness.Environment(CliHarness.IssuedKey(), (CliEndpoint.Variable, server.Origin)),
+            proxy => TestCertificates.TrustingHandler(certificate, proxy),
+            null,
+            null,
+            CliHarness.Get(field));
+
+        Assert.Equal(0, run.ExitCode);
+        string head = Assert.Single(await server.ConnectionsAsync()).RequestHead!;
+        Assert.StartsWith(
+            $"GET /api/v1/entries/{CliHarness.EntryId:D}/fields/{segment} HTTP/1.1\r\n",
+            head,
+            StringComparison.Ordinal);
     }
 
     /// <summary>
@@ -131,7 +159,7 @@ public sealed class TransportTests
 
         CliRun run = await CliHarness.RunAsync(
             CliHarness.Environment(key, (CliEndpoint.Variable, server.Origin)),
-            () => TestCertificates.TrustingHandler(certificate),
+            proxy => TestCertificates.TrustingHandler(certificate, proxy),
             null,
             null,
             CliHarness.Get());
@@ -160,7 +188,7 @@ public sealed class TransportTests
 
         CliRun run = await CliHarness.RunAsync(
             CliHarness.Environment(key, (CliEndpoint.Variable, server.Origin)),
-            () => TestCertificates.TrustingHandler(certificate),
+            proxy => TestCertificates.TrustingHandler(certificate, proxy),
             null,
             null,
             CliHarness.Get());
@@ -230,7 +258,7 @@ public sealed class TransportTests
     [Fact]
     public void TheHandlerUsesNoProxyAndFollowsNoRedirect()
     {
-        using SocketsHttpHandler handler = CliTransport.CreateHandler();
+        using SocketsHttpHandler handler = CliTransport.CreateHandler(null);
 
         Assert.False(handler.UseProxy);
         Assert.Null(handler.Proxy);

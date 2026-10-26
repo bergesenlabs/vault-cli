@@ -220,14 +220,15 @@ internal static class TestCertificates
     }
 
     /// <summary>
-    /// The CLI's own handler, told to trust <paramref name="certificate"/>
-    /// as a root. Everything else about the handler is the production one,
-    /// proxy, redirect, and propagation settings included; only the trust
-    /// anchor differs, and the CLI itself has no way to set one.
+    /// The CLI's own handler, with the proxy the CLI chose, told to trust
+    /// <paramref name="certificate"/> as a root. Everything else about the
+    /// handler is the production one, proxy, redirect, and propagation
+    /// settings included; only the trust anchor differs, and the CLI itself
+    /// has no way to set one.
     /// </summary>
-    public static SocketsHttpHandler TrustingHandler(X509Certificate2 certificate)
+    public static SocketsHttpHandler TrustingHandler(X509Certificate2 certificate, IWebProxy? proxy = null)
     {
-        SocketsHttpHandler handler = CliTransport.CreateHandler();
+        SocketsHttpHandler handler = CliTransport.CreateHandler(proxy);
         X509ChainPolicy policy = new()
         {
             TrustMode = X509ChainTrustMode.CustomRootTrust,

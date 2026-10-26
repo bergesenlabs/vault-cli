@@ -19,8 +19,8 @@ public sealed class ProcessTests
 {
     private static readonly TimeSpan ProcessLimit = TimeSpan.FromSeconds(60);
 
-    private static readonly string[] ProxyVariables =
-        ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"];
+    private static readonly string[] IgnoredProxyVariables =
+        ["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"];
 
     /// <summary>
     /// Each failure path the process can reach without a server it trusts.
@@ -64,15 +64,16 @@ public sealed class ProcessTests
     }
 
     /// <summary>
-    /// Every proxy variable the .NET default proxy reads points at a
-    /// recording listener, and the request still goes straight to the
-    /// origin. On Linux the origin's certificate is made trusted through
-    /// <c>SSL_CERT_FILE</c>, where the platform reads trust anchors, so the
-    /// request succeeds end to end. Elsewhere the handshake proves the
-    /// connection went to the origin, and the trust failure ends it.
+    /// Every proxy variable the .NET default proxy reads, but the two HTTPS
+    /// ones the CLI chooses for itself, points at a recording listener, and
+    /// the request still goes straight to the origin. On Linux the origin's
+    /// certificate is made trusted through <c>SSL_CERT_FILE</c>, where the
+    /// platform reads trust anchors, so the request succeeds end to end.
+    /// Elsewhere the handshake proves the connection went to the origin, and
+    /// the trust failure ends it.
     /// </summary>
     [Fact]
-    public async Task TheProxyVariablesAreIgnored()
+    public async Task TheNonHttpsProxyVariablesAreIgnored()
     {
         string key = CliHarness.IssuedKey();
         using QuietListener proxy = new();
@@ -80,7 +81,7 @@ public sealed class ProcessTests
         await using TlsServer origin = new(certificate, _ => TlsServer.Json("{\"value\":\"direct\"}"));
         using TemporaryDirectory anchors = new();
         Dictionary<string, string> environment = Environment(key, origin.Origin);
-        foreach (string variable in ProxyVariables)
+        foreach (string variable in IgnoredProxyVariables)
         {
             environment[variable] = $"http://127.0.0.1:{proxy.Port}";
         }
@@ -109,6 +110,60 @@ public sealed class ProcessTests
         {
             Assert.Equal(102, run.ExitCode);
             Assert.Equal(0, connection.ApplicationBytes);
+        }
+    }
+
+    /// <summary>
+    /// The process reads <c>HTTPS_PROXY</c> and a key file named by
+    /// <c>--key-file</c> from its real environment and file system, with no
+    /// <c>VAULT_AGENT_KEY</c> at all: the recording proxy sees the
+    /// <c>CONNECT</c> and, on Linux, where the origin is made trusted and the
+    /// key file is checked through <c>statx</c>, the value comes back through
+    /// the tunnel.
+    /// </summary>
+    [Fact]
+    public async Task TheProcessReadsTheHttpsProxyAndTheKeyFile()
+    {
+        string key = CliHarness.IssuedKey();
+        using X509Certificate2 certificate = TestCertificates.CreateServerCertificate();
+        await using TlsServer origin = new(certificate, _ => TlsServer.Json("{\"value\":\"through\"}"));
+        await using ConnectProxy proxy = new();
+        using TemporaryDirectory files = new();
+        string keyFile = Path.Combine(files.Path, "key");
+        await File.WriteAllTextAsync(keyFile, key + "\n");
+        Dictionary<string, string> environment = new(StringComparer.Ordinal)
+        {
+            [CliEndpoint.Variable] = origin.Origin,
+            [CliProxy.Variable] = proxy.Address,
+        };
+        if (OperatingSystem.IsLinux())
+        {
+            File.SetUnixFileMode(keyFile, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+            string pem = Path.Combine(files.Path, "anchor.pem");
+            await File.WriteAllTextAsync(pem, TestCertificates.Pem(certificate));
+            environment["SSL_CERT_FILE"] = pem;
+            environment["SSL_CERT_DIR"] = files.Path;
+        }
+
+        ProcessRun run = await ProcessRun.StartAsync(
+            environment,
+            ["get", $"{CliHarness.EntryId:D}/Password", "--key-file", keyFile]);
+
+        string head = Assert.Single(await proxy.HeadsAsync());
+        Assert.StartsWith($"CONNECT 127.0.0.1:{origin.Port} ", head, StringComparison.Ordinal);
+        Assert.DoesNotContain(key, run.Stderr, StringComparison.Ordinal);
+        if (OperatingSystem.IsLinux())
+        {
+            Assert.True(run.ExitCode == 0, run.Stderr);
+            Assert.Equal("through"u8.ToArray(), run.Stdout);
+            Assert.Contains(
+                $"Authorization: Bearer {key}",
+                Assert.Single(await origin.ConnectionsAsync()).RequestHead,
+                StringComparison.Ordinal);
+        }
+        else
+        {
+            Assert.Equal(102, run.ExitCode);
         }
     }
 

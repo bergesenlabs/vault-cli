@@ -1,3 +1,4 @@
+using System.Net;
 using System.Text;
 
 using Vault.Core.AgentKeys;
@@ -14,7 +15,8 @@ internal sealed record CliRun(int ExitCode, byte[] Stdout, string Stderr)
 
 /// <summary>
 /// Drives <see cref="VaultCli.RunAsync"/> the way <c>Program</c> does, with
-/// the environment, the handler, and the timeout injected.
+/// the environment, the handler, and the timeout injected, and, where a test
+/// gives them, the key-file system and the clock.
 /// </summary>
 /// <remarks>
 /// Every run asserts the two properties no path may break, whatever the test
@@ -58,15 +60,27 @@ internal static class CliHarness
         HttpMessageHandler handler,
         params string[] arguments)
     {
-        return RunAsync(environment, () => handler, null, null, arguments);
+        return RunAsync(environment, _ => handler, null, null, arguments);
+    }
+
+    public static Task<CliRun> RunAsync(
+        IReadOnlyDictionary<string, string?> environment,
+        Func<IWebProxy?, HttpMessageHandler> createHandler,
+        TimeSpan? timeout,
+        CliInterrupt? interrupt,
+        params string[] arguments)
+    {
+        return RunAsync(environment, createHandler, timeout, interrupt, null, null, arguments);
     }
 
     public static async Task<CliRun> RunAsync(
         IReadOnlyDictionary<string, string?> environment,
-        Func<HttpMessageHandler> createHandler,
+        Func<IWebProxy?, HttpMessageHandler> createHandler,
         TimeSpan? timeout,
         CliInterrupt? interrupt,
-        params string[] arguments)
+        KeyFileSystem? keyFiles,
+        TimeProvider? time,
+        string[] arguments)
     {
         using MemoryStream stdout = new();
         using StringWriter stderr = new();
@@ -79,7 +93,9 @@ internal static class CliHarness
             stderr,
             used,
             createHandler,
-            timeout ?? CliTransport.Timeout));
+            timeout ?? CliTransport.Timeout,
+            keyFiles ?? KeyFileSystem.Platform,
+            time ?? TimeProvider.System));
 
         CliRun run = new(exitCode, stdout.ToArray(), stderr.ToString());
         AssertContract(run, environment);
@@ -104,8 +120,10 @@ internal static class CliHarness
             stdout,
             stderr,
             interrupt,
-            () => handler,
-            CliTransport.Timeout));
+            _ => handler,
+            CliTransport.Timeout,
+            KeyFileSystem.Platform,
+            TimeProvider.System));
 
         string text = stderr.ToString();
         Assert.Single(text.Split('\n', StringSplitOptions.RemoveEmptyEntries));

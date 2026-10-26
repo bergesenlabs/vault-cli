@@ -23,16 +23,18 @@ is being written, which "Exit codes" describes.
 ## What this release does
 
 This release has one command, `vault get`, and reads an entry by its
-identifier. Each of the following arrives in a later release, and until then
+identifier. It takes its key from the environment or from a key file, reaches
+Vault directly or through an HTTPS proxy, and waits out a rate limit within a
+fixed budget. Each of the following arrives in a later release, and until then
 is refused or absent rather than half there:
 
 - an entry named by vault and title rather than by id, `vault list`,
   `vault search`, and `vault vaults` (#254);
 - `vault run`, which places values in a child process's environment (#256),
   with CI masking and delivery on stdin (#511);
-- a key file, the plaintext exception for a literal loopback address, an
-  HTTPS proxy, and a bounded retry on 429 (#509);
 - release binaries (#270).
+
+There is no plaintext mode, for a local server or any other.
 
 ## Getting it
 
@@ -50,20 +52,62 @@ self-contained binaries that do not are #270's.
 
 ## Configuration
 
-Two things are needed, and both come from the environment so that neither has
-to be typed on a command line that other users and logs can read.
+Two things are needed: the agent key and the server's address. Neither is
+ever typed on a command line that other users and logs can read.
 
-**`VAULT_AGENT_KEY`** holds the agent key, exactly as the Security page issued
-it: `vlt_agent_`, 11 characters, a full stop, and 43 characters, 65 in all.
-Issue a key with read access to the entries the job needs and nothing more.
+**The agent key** comes from exactly one of three sources:
 
-- Unset, set but empty, or anything but that shape is a credential failure,
-  101, before any request. A key with a trailing newline is not trimmed.
+- `VAULT_AGENT_KEY`, holding the key itself;
+- `VAULT_AGENT_KEY_FILE`, naming a key file;
+- `--key-file <path>`, naming a key file.
+
+The key is exactly as the Security page issued it: `vlt_agent_`, 11
+characters, a full stop, and 43 characters, 65 in all. Issue a key with read
+access to the entries the job needs and nothing more.
+
+- More than one source set is a credential failure, 101, before any request.
+  Nothing is preferred over anything else, so a stale `VAULT_AGENT_KEY` left
+  in a CI environment cannot quietly beat the key file a step meant to use.
+- A source that is set is used even when it is empty, so an empty one is 101
+  too. GitHub Actions expands a secret that does not exist to an empty string,
+  and that must fail rather than fall through to another source.
+- In `VAULT_AGENT_KEY`, anything but that exact shape is 101. A key with a
+  trailing newline is not trimmed there.
 - There is no option that takes a key and there never will be. On Linux a
-  command line is readable by every user on the host.
-- `VAULT_AGENT_KEY_FILE` is reserved for the key file #509 adds. Until then,
-  setting it is refused with 101, even beside a valid `VAULT_AGENT_KEY`, so a
-  script written now cannot change meaning when key files arrive.
+  command line is readable by every user on the host. `--key-file` takes a
+  path, never a key.
+
+**A key file** holds the key and nothing else. Whitespace around it is
+trimmed, so a newline from `echo` is fine; a second line, a comment, or
+anything over 1024 bytes is refused. The file is read afresh on every run and
+never written, so a process that rotates it must replace it atomically, by
+writing a new file and renaming it over the old one.
+
+On Linux the CLI refuses the file unless it is a regular file, owned by the
+user `vault` runs as, with no permission for group or other. A symbolic link is
+followed, and the checks apply to the file it points to. Each failure is 101
+before any request, and none is a warning: the CLI never changes a key file's
+permissions for you.
+
+```sh
+umask 077
+printf '%s\n' "$KEY_FROM_THE_SECURITY_PAGE" > ~/.config/vault/deploy-key
+chmod 600 ~/.config/vault/deploy-key
+vault get --key-file ~/.config/vault/deploy-key 3f2a8c1e-5b7d-4e9f-a0c1-2d3e4f5a6b7c/Password
+```
+
+On Windows the CLI checks no access control list. The key file is protected
+only by the ACL you give it, so keep it under your own profile, for example
+`%USERPROFILE%\.vault\deploy-key`, where other users cannot read it by
+default.
+
+**In a container**, the default secret mounts fail the Linux rule. Kubernetes
+projects a secret as a root-owned `0644` file, and adds group bits under
+`fsGroup`. Docker Swarm mounts one as `0444` unless the service sets the
+secret's `uid` and `mode`. A Swarm secret given the container user's `uid` and
+mode `0400`, or a bind mount of a `0600` host file owned by that uid, can be
+read as a key file. Otherwise read the key from `VAULT_AGENT_KEY`, populated
+from the secret, in Kubernetes through `secretKeyRef`.
 
 **`VAULT_URL`**, or the `--url` option, names the server's origin:
 `https://vault.example.com`, or with a port, `https://vault.example.com:8443`.
@@ -72,10 +116,20 @@ variable that is set counts even when it is empty, because CI systems expand a
 missing variable to an empty string. A path, a query, a fragment, or user
 information in the URL is refused with 100.
 
-`http://` is refused with 103 before any connection is made, `localhost` and
-`127.0.0.1` included. The certificate is checked against the platform's trust
-store, and nothing turns that off. An organisation with a private certificate
-authority installs it where the platform reads trust anchors.
+`http://` is refused with 103 before any connection is made, `localhost`,
+`127.0.0.1`, and `::1` included, and there is no option that changes that. The
+certificate is checked against the platform's trust store, and nothing turns
+that off. An organisation with a private certificate authority installs it
+where the platform reads trust anchors.
+
+To use the CLI against a Vault running on your own machine, run that Vault
+over HTTPS with the .NET development certificate:
+
+```sh
+dotnet dev-certs https --trust
+dotnet run --project src/Vault.Web --urls https://localhost:8443
+vault --url https://localhost:8443 get <reference>
+```
 
 In GitHub Actions:
 
@@ -95,7 +149,7 @@ yourself, or wait for `vault run`.
 ## `vault get`
 
 ```text
-vault get <reference> [--totp] [--newline] [--url <https-url>]
+vault get <reference> [--totp] [--newline] [--url <https-url>] [--key-file <path>]
 ```
 
 - `vault get <entry-id>/<field>` prints that field's value, read through
@@ -148,8 +202,11 @@ character any POSIX shell or PowerShell treats specially, so a reference means
 the same thing quoted or not. The one exception is a Windows batch file, where
 each `%` is written `%%`.
 
-A field cannot be `.` or `..`, because neither can travel as a path segment.
-No part may be empty or only spaces.
+No part may be empty or only spaces. A field named `.` or `..` is read like
+any other: `<entry-id>/.` asks for the field `.`. Neither name can travel bare
+as a path segment, because the server's host removes dot segments before
+routing, so the CLI sends it with one leading space, `%20.` or `%20..`, which
+the server's match ignores as it ignores the spaces around any field name.
 
 **Name references are specified here and not yet resolved.** This release
 parses them fully and refuses them with 100, saying name references are not
@@ -163,6 +220,7 @@ Each of these parses as shown. A test reads this table, so it is kept true.
 | `3F2A8C1E-5B7D-4E9F-A0C1-2D3E4F5A6B7C/api key` | no | entry `3f2a8c1e-5b7d-4e9f-a0c1-2d3e4f5a6b7c`, field `api key` |
 | `3f2a8c1e-5b7d-4e9f-a0c1-2d3e4f5a6b7c` | yes | entry `3f2a8c1e-5b7d-4e9f-a0c1-2d3e4f5a6b7c` |
 | `3f2a8c1e-5b7d-4e9f-a0c1-2d3e4f5a6b7c/Token%2FRefresh` | no | entry `3f2a8c1e-5b7d-4e9f-a0c1-2d3e4f5a6b7c`, field `Token/Refresh` |
+| `3f2a8c1e-5b7d-4e9f-a0c1-2d3e4f5a6b7c/..` | no | entry `3f2a8c1e-5b7d-4e9f-a0c1-2d3e4f5a6b7c`, field `..` |
 | `Personal/GitHub/Password` | no | vault `Personal`, title `GitHub`, field `Password` |
 | `Personal/Work/GitHub/Password` | no | vault `Personal`, collection `Work`, title `GitHub`, field `Password` |
 | `Personal/GitHub` | yes | vault `Personal`, title `GitHub` |
@@ -180,7 +238,6 @@ Each of these parses as shown. A test reads this table, so it is kept true.
 | `{3f2a8c1e-5b7d-4e9f-a0c1-2d3e4f5a6b7c}/Password` | no | refused |
 | `Personal//Password` | no | refused |
 | `3f2a8c1e-5b7d-4e9f-a0c1-2d3e4f5a6b7c/` | no | refused |
-| `3f2a8c1e-5b7d-4e9f-a0c1-2d3e4f5a6b7c/..` | no | refused |
 | `Infra/100% uptime/Password` | no | refused |
 | `Infra/Dangling %2/Password` | no | refused |
 | `a/b/c/d/e` | no | refused |
@@ -209,15 +266,15 @@ code; a test holds the two tables to the same codes and meanings.
 | --- | --- | --- |
 | 0 | Success | `vault get` |
 | 100 | Usage error: unknown command or option, malformed reference, conflicting options, no endpoint, or a malformed endpoint | `vault get`, and a name reference until #254 |
-| 101 | Credential failure: no source, more than one source, an empty source, or a key file that fails its preconditions | `vault get`, before any request; a set `VAULT_AGENT_KEY_FILE` until #509 |
+| 101 | Credential failure: no source, more than one source, an empty source, or a key file that fails its preconditions | `vault get`, before any request |
 | 102 | Transport failure: connection refused, DNS failure, TLS handshake or certificate failure, timeout | `vault get` |
-| 103 | Transport policy refusal: plaintext endpoint without the loopback exception, or any redirect | `vault get`, before any connection for `http://` |
+| 103 | Transport policy refusal: a plaintext endpoint, or any redirect | `vault get`, before any connection for `http://` |
 | 104 | Authentication failure: the server answered 401 | `vault get` |
 | 105 | Forbidden: the server answered 403 | `vault get` |
 | 106 | Absent: the server answered 404, or a reference matched no entry or no field | `vault get`, which also raises it for a field that holds no value |
 | 107 | Ambiguous: a reference or a container name matched more than one candidate | nothing yet: name references, #254 |
 | 108 | Conflict or precondition: the server answered 409, 412, or 428 | nothing a read can raise: REST answers these only to writes, and `vault get` maps them only in case |
-| 109 | Rate limited: the server answered 429 after the retry cap | `vault get`, at once until the retry in #509 |
+| 109 | Rate limited: the server answered 429 after the retry cap | `vault get`, once a 429 cannot be waited out within the budget under "Transport" |
 | 110 | Server or protocol failure: 5xx, a 1xx or success status the endpoint does not document, or a response the CLI cannot parse | `vault get` |
 | 111 | Request refused: any other 4xx, including an oversized limit | `vault get`, such as the 400 for `--totp` when an entry's stored seed cannot produce a code |
 | 112 | Incomplete: the server marked a result truncated where a complete one was required | nothing yet: `vault list` and `vault search`, #254 |
@@ -231,8 +288,9 @@ code; a test holds the two tables to the same codes and meanings.
 
 The checks run in a fixed order, and the first that fails decides the code:
 the command line and the reference (100), the endpoint (100, then 103 for
-`http://`), the credential (101), then the request. So the key is read only
-once the endpoint it would go to is known to be HTTPS.
+`http://`), the proxy (100), the credential (101), then the request. So the key
+is read only once the endpoint it would go to is known to be HTTPS and the
+route to it is settled.
 
 A revoked, expired, unknown, or emptied-grant key all exit 104 with the same
 message, because the server answers them identically and the CLI adds nothing
@@ -252,15 +310,35 @@ line.
 ## Transport
 
 - HTTPS only, validated against the platform's trust store.
-- No proxy. `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, their lowercase forms,
-  and the Windows system proxy are all ignored until #509 adds the HTTPS proxy
-  rules.
+- **An HTTPS proxy, and only that.** `HTTPS_PROXY`, or `https_proxy` when
+  `HTTPS_PROXY` is unset, names a proxy, and the CLI opens a `CONNECT` tunnel
+  through it, so TLS and the certificate check still run end to end with
+  Vault. A proxy that answers with its own certificate fails that check, 102,
+  and one that refuses the tunnel is 102 too. The proxy is `http://` or
+  `https://`, or a bare `host:port`, which is read as `http://`; anything else
+  is 100. A user name and password in it are sent to the proxy only when it
+  asks, and never appear in a diagnostic. Set but empty means no proxy.
+- `NO_PROXY`, or `no_proxy` when `NO_PROXY` is unset, lists hosts reached
+  directly, separated by commas: `*` for every host; a host name, which also
+  covers its subdomains, with or without a leading `.` or `*.`; or an IP
+  address, matched exactly. Any entry may end in `:port`. A CIDR range is not
+  read as one.
+- `HTTP_PROXY`, `ALL_PROXY`, their lowercase forms, and the Windows system
+  proxy are never read.
 - No redirect is followed. Any 3xx exits 103 after one request, so the key is
   never sent anywhere but the configured origin.
-- One request per command, with no retry.
-- **A 30-second budget** for the whole request, from connecting to the last
-  byte of the response. Expiry exits 102, unless the server's refusal had
-  already arrived, whose status then decides.
+- **A 429 is waited out, within limits.** The CLI waits as long as the
+  server's `Retry-After` asks, in seconds or as a date, and tries again: at
+  most three attempts at a request, and at most 120 seconds of waiting in one
+  run, shared by every request it makes. Vault asks for 60 seconds, so that is
+  two waits. A 429 with no usable `Retry-After`, or one asking for more than is
+  left, exits 109 at once rather than waiting, and the stderr line says which.
+  Ctrl+C during a wait exits 115. Nothing else is retried: not another
+  refusal, and not a connection that failed.
+- **A 30-second budget** for each attempt, from connecting to the last byte of
+  the response. A wait a 429 asks for does not count against it. Expiry exits
+  102, unless the server's refusal had already arrived, whose status then
+  decides.
 - A successful response that is not JSON, such as a captive portal's page, is
   refused with 110 before its body is read.
 - A successful response whose body is larger than 1 MiB is refused with 110
@@ -276,7 +354,8 @@ line.
 
 - Accept a key or a secret on the command line.
 - Write to disk: no cache of a key, a response, or an identifier, no temporary
-  file, no log, no terminal title.
+  file, no log, no terminal title. It never writes, creates, or changes the
+  permissions of a key file.
 - Put a key, a value, or a response body on stderr.
 - Exit 0 without writing a value, or start writing one before the whole
   response has been read and parsed.

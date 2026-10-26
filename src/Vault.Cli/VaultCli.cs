@@ -1,11 +1,14 @@
+using System.Net;
 using System.Text;
 
 namespace Vault.Cli;
 
 /// <summary>
 /// Everything one run of the CLI reads from and writes to, so a test can
-/// drive the whole path with a stub handler, an injected environment, and an
-/// injected timeout, and <c>Program</c> can drive it with the real ones.
+/// drive the whole path with a stub handler, an injected environment, file
+/// system, clock, and timeout, and <c>Program</c> can drive it with the real
+/// ones. <see cref="CreateHandler"/> is given the proxy the environment chose,
+/// or <see langword="null"/> for none.
 /// </summary>
 internal sealed record CliInvocation(
     IReadOnlyList<string> Arguments,
@@ -13,8 +16,10 @@ internal sealed record CliInvocation(
     Stream Stdout,
     TextWriter Stderr,
     CliInterrupt Interrupt,
-    Func<HttpMessageHandler> CreateHandler,
-    TimeSpan Timeout);
+    Func<IWebProxy?, HttpMessageHandler> CreateHandler,
+    TimeSpan Timeout,
+    KeyFileSystem KeyFiles,
+    TimeProvider Time);
 
 /// <summary>
 /// One run: parse, check, send, and either write the value or report why not.
@@ -23,9 +28,10 @@ internal sealed record CliInvocation(
 /// <para>
 /// The checks run in a fixed order, and each failure stops the run before
 /// any later step: the command line and the reference (100), the endpoint
-/// (100, then 103 for <c>http://</c>), and the credential (101). The token is
-/// read only once the endpoint it would go to is known to be HTTPS, and the
-/// <c>Authorization</c> header is built only after all of them pass.
+/// (100, then 103 for <c>http://</c>), the proxy (100), and the credential
+/// (101). The token is read only once the endpoint it would go to is known to
+/// be HTTPS and the route to it is settled, and the <c>Authorization</c>
+/// header is built only after all of them pass.
 /// </para>
 /// <para>
 /// Every failure before the write leaves stdout empty and writes one line to
@@ -139,21 +145,23 @@ internal static class VaultCli
         Uri origin = CliEndpoint.Resolve(
             arguments.Url,
             invocation.Environment(CliEndpoint.Variable));
-        string token = CliCredential.Read(invocation.Environment);
+        CliProxy? proxy = CliProxy.FromEnvironment(invocation.Environment);
+        string token = CliCredential.Read(invocation.Environment, arguments.KeyFile, invocation.KeyFiles);
         Uri requestUri = arguments.Totp
             ? RestRequest.TotpUri(origin, reference.EntryId)
             : RestRequest.FieldUri(origin, reference.EntryId, reference.Field!);
 
         invocation.Interrupt.Token.ThrowIfCancellationRequested();
         byte[] body;
-        using (HttpMessageHandler handler = invocation.CreateHandler())
+        using (HttpMessageHandler handler = invocation.CreateHandler(proxy))
         {
             body = await RestRequest.SendAsync(
                 handler,
                 requestUri,
                 token,
                 invocation.Interrupt,
-                invocation.Timeout);
+                invocation.Timeout,
+                new RateLimitBudget(invocation.Time));
         }
 
         string value = arguments.Totp

@@ -118,9 +118,9 @@ internal static class CliTransport
 /// <para>
 /// It is kept per connection, not per request, because the handler resends a
 /// request on a new connection by itself when one closes before any response
-/// byte, a few times within one attempt. Each such resend opens a new tunnel,
-/// which clears the mark, so a resend is judged by its own connection and
-/// never by an earlier one's. Connections are not reused, and the CLI has one
+/// byte, a few times within one attempt, and resends a <c>CONNECT</c> the
+/// proxy closed unanswered as well. Each new tunnel clears the mark, so a
+/// resend is judged by its own connection and never by an earlier one's. Connections are not reused, and the CLI has one
 /// request in flight per handler, so the newest connection is the one the
 /// failing request was on.
 /// </para>

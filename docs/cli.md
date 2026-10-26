@@ -324,8 +324,10 @@ line.
   Once the tunnel has reached Vault, Vault's own replies are judged as they
   are without a proxy. The proxy is `http://` or
   `https://`, or a bare `host:port`, which is read as `http://`; anything else
-  is 100. A user name and password in it are sent to the proxy only when it
-  asks, and never appear in a diagnostic. Set but empty means no proxy.
+  is 100. A user name and password in it are sent to the proxy only once it
+  has asked for them with a 407; after that the HTTP stack may send them on
+  its later `CONNECT`s to the same proxy in that run. They never appear in a
+  diagnostic. Set but empty means no proxy.
 - `NO_PROXY`, or `no_proxy` when `NO_PROXY` is unset, lists hosts reached
   directly, separated by commas: `*` for every host; a host name, which also
   covers its subdomains, with or without a leading `.` or `*.`; or an IP
@@ -347,7 +349,10 @@ line.
   closes before any byte of a response, up to three more times on .NET 10,
   within the same attempt's 30 seconds. It goes to the same origin by the
   same route, so the server can see a request more than once without having
-  answered it.
+  answered it. Through a proxy each resend opens a new tunnel, and the stack
+  also resends a `CONNECT` the proxy closed without answering, so a proxy
+  that closes every `CONNECT` sees up to 16 in one attempt on .NET 10. Count
+  that before reading a proxy's log or its lockout counter.
 - **A 30-second budget** for each attempt, from connecting to the last byte of
   the response. A wait a 429 asks for does not count against it. Expiry exits
   102, unless the server's refusal had already arrived, whose status then

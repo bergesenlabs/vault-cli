@@ -107,10 +107,41 @@ public sealed class TransportTests
     }
 
     /// <summary>
+    /// The control for the test above: the keep-alive server does keep a
+    /// connection open, so the two connections there are the CLI's doing and
+    /// not the server's. A handler that allows reuse sends two requests to it
+    /// on one connection.
+    /// </summary>
+    [Fact]
+    public async Task TheKeepAliveServerKeepsAConnectionForAHandlerThatReuses()
+    {
+        using X509Certificate2 certificate = TestCertificates.CreateServerCertificate();
+        await using TlsServer server = new(
+            certificate,
+            _ => TlsServer.Json("{\"value\":\"v\"}", close: false),
+            keepAlive: true);
+        SocketsHttpHandler handler = TestCertificates.TrustingHandler(certificate);
+        handler.PooledConnectionLifetime = Timeout.InfiniteTimeSpan;
+
+        using (HttpClient client = new(handler))
+        {
+            using HttpResponseMessage first = await client.GetAsync(new Uri($"{server.Origin}/one"));
+            await first.Content.ReadAsByteArrayAsync();
+            using HttpResponseMessage second = await client.GetAsync(new Uri($"{server.Origin}/two"));
+            await second.Content.ReadAsByteArrayAsync();
+        }
+
+        ServedConnection connection = Assert.Single(await server.ConnectionsAsync());
+        Assert.Equal(2, connection.Requests);
+    }
+
+    /// <summary>
     /// The handler resends a request on a new connection by itself when one
-    /// closes before any byte of a response, and docs/cli.md says so. Every
-    /// resend goes to the configured origin, and they are bounded: an
-    /// endpoint that reads every request and closes sees at most four.
+    /// closes before any byte of a response, and docs/cli.md says so: an
+    /// endpoint that reads every request and closes sees more than one and
+    /// at most four, each carrying the key to the configured origin, which is
+    /// the only server there is. Fewer than two would mean the resend the
+    /// page describes did not happen.
     /// </summary>
     [Fact]
     public async Task TheHandlersOwnResendsAreBoundedAndGoToTheOrigin()
@@ -129,7 +160,7 @@ public sealed class TransportTests
         Assert.Equal("vault: the connection to the endpoint failed\n", run.Stderr);
         Assert.Equal(102, run.ExitCode);
         ServedConnection[] connections = await server.ConnectionsAsync();
-        Assert.InRange(connections.Length, 1, 4);
+        Assert.InRange(connections.Length, 2, 4);
         Assert.All(connections, connection => Assert.Contains($"Authorization: Bearer {key}", connection.RequestHead, StringComparison.Ordinal));
     }
 

@@ -350,6 +350,29 @@ public sealed class ProxyTests
     }
 
     /// <summary>
+    /// A proxy that closes every <c>CONNECT</c> without answering sees the
+    /// handler resend it, and resend the request around it, as docs/cli.md
+    /// says: more than one and at most 16 in one attempt, and the run ends as
+    /// the proxy's failure, 102.
+    /// </summary>
+    [Fact]
+    public async Task AProxyThatClosesEveryConnectSeesABoundedNumber()
+    {
+        using X509Certificate2 certificate = TestCertificates.CreateServerCertificate();
+        await using TlsServer origin = new(certificate, _ => TlsServer.Json("{\"value\":\"must not\"}"));
+        await using ConnectProxy proxy = new(answerWith: []);
+
+        CliRun run = await Run(certificate, origin, (CliProxy.Variable, proxy.Address));
+
+        Assert.Equal(102, run.ExitCode);
+        Assert.Contains($"the proxy {CliProxy.Variable} names", run.Stderr, StringComparison.Ordinal);
+        string[] heads = await proxy.HeadsAsync();
+        Assert.InRange(heads.Length, 2, 16);
+        Assert.All(heads, head => Assert.StartsWith($"CONNECT 127.0.0.1:{origin.Port} ", head, StringComparison.Ordinal));
+        Assert.Empty(await origin.ConnectionsAsync());
+    }
+
+    /// <summary>
     /// Connections are never reused, even by an endpoint that keeps them
     /// open. A 429 the endpoint answers on a kept-alive connection is
     /// followed, through a working tunnel, by a reply that is not HTTP on the

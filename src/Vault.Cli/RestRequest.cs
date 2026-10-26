@@ -199,11 +199,22 @@ internal static class RestRequest
     /// its own failure to as a refused tunnel. So those name the proxy, by
     /// its variable and never its value, which may carry a password.
     /// </summary>
+    /// <remarks>
+    /// A reply that is not valid HTTP is the server's, 110, when the request
+    /// went direct. Through a proxy it is 102 and names the proxy first: the
+    /// handler reports a <c>CONNECT</c> answered by something that is not an
+    /// HTTP proxy, such as a TLS port or an SSH banner, exactly as it reports
+    /// a malformed response from the server, and of the two only the proxy is
+    /// a likely cause, because Vault speaks HTTP. A reply that ends before
+    /// it is complete is read the same way through a proxy, because a short
+    /// non-HTTP answer ends that way on some platforms.
+    /// </remarks>
     private static CliFailure Transport(HttpRequestError error, string? proxyVariable)
     {
-        if (error is HttpRequestError.InvalidResponse
+        bool malformed = error is HttpRequestError.InvalidResponse
             or HttpRequestError.HttpProtocolError
-            or HttpRequestError.ConfigurationLimitExceeded)
+            or HttpRequestError.ConfigurationLimitExceeded;
+        if (malformed && proxyVariable is null)
         {
             return new CliFailure(
                 CliExitCode.ServerOrProtocol,
@@ -213,12 +224,15 @@ internal static class RestRequest
         string proxy = $"the proxy {proxyVariable} names";
         return new CliFailure(CliExitCode.Transport, (error, proxyVariable) switch
         {
+            _ when malformed || error == HttpRequestError.ResponseEnded =>
+                $"no complete HTTP response came back through {proxy}; check that it names an HTTP proxy,"
+                    + " not a TLS or other port",
             (HttpRequestError.NameResolutionError, null) => "the endpoint's host name could not be resolved",
             (HttpRequestError.NameResolutionError, _) => $"the host name of {proxy} could not be resolved",
             (HttpRequestError.SecureConnectionError, null) => "the TLS handshake failed, or the server's certificate is not trusted",
             (HttpRequestError.SecureConnectionError, _) =>
-                $"the TLS handshake through {proxy} failed, or a certificate is not trusted,"
-                    + " the proxy's own or one presented in the endpoint's place",
+                $"the TLS handshake through {proxy} failed: the endpoint's certificate, or one the proxy"
+                    + " presented in its place, is not trusted, or the proxy's own TLS failed",
             (HttpRequestError.ProxyTunnelError, _) => $"{proxy} did not open a tunnel to the endpoint",
             (HttpRequestError.ConnectionError, null) => "could not connect to the endpoint",
             (HttpRequestError.ConnectionError, _) => $"could not connect to {proxy}",

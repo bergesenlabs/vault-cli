@@ -103,7 +103,10 @@ public sealed class TransportTests
     /// <summary>
     /// Every plaintext loopback form, the IPv6 address included on a
     /// listener bound to it, is refused before a connection. There is no
-    /// flag that changes this.
+    /// flag that changes this. A host with no IPv6 loopback, such as a
+    /// container on Docker's default network, cannot bind the listener; the
+    /// refusal is still asserted there, against a port nothing listens on,
+    /// and only the observation that nothing connected is lost.
     /// </summary>
     [Theory]
     [InlineData("http://127.0.0.1:{0}", false)]
@@ -111,18 +114,35 @@ public sealed class TransportTests
     [InlineData("http://[::1]:{0}", true)]
     public async Task APlaintextEndpointIsRefusedBeforeAnyConnection(string template, bool ipv6)
     {
-        using QuietListener listener = new(ipv6 ? IPAddress.IPv6Loopback : IPAddress.Loopback);
+        using QuietListener? listener = Listen(ipv6 ? IPAddress.IPv6Loopback : IPAddress.Loopback);
+        int port = listener?.Port ?? QuietListener.ClosedPort();
         string key = CliHarness.IssuedKey();
 
         CliRun run = await CliHarness.RunAsync(
-            CliHarness.Environment(key, (CliEndpoint.Variable, string.Format(System.Globalization.CultureInfo.InvariantCulture, template, listener.Port))),
+            CliHarness.Environment(key, (CliEndpoint.Variable, string.Format(System.Globalization.CultureInfo.InvariantCulture, template, port))),
             CliTransport.CreateHandler,
             null,
             null,
             CliHarness.Get());
 
         Assert.Equal(103, run.ExitCode);
-        Assert.False(listener.WasConnected, "The CLI connected to a plaintext endpoint.");
+        Assert.False(listener?.WasConnected ?? false, "The CLI connected to a plaintext endpoint.");
+    }
+
+    /// <summary>
+    /// A listener on <paramref name="address"/>, or <see langword="null"/>
+    /// on a host that cannot bind it.
+    /// </summary>
+    private static QuietListener? Listen(IPAddress address)
+    {
+        try
+        {
+            return new QuietListener(address);
+        }
+        catch (System.Net.Sockets.SocketException)
+        {
+            return null;
+        }
     }
 
     /// <summary>

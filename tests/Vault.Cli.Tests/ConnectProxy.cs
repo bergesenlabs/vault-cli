@@ -15,7 +15,9 @@ namespace Vault.Cli.Tests;
 /// certificate it is an intercepting one: it answers the <c>CONNECT</c> and
 /// then presents that certificate itself, as a TLS-terminating proxy does.
 /// Told to refuse, it answers every <c>CONNECT</c> with 403. Given Basic
-/// credentials, it answers a <c>CONNECT</c> without them with 407.
+/// credentials, it answers a <c>CONNECT</c> without them with 407. Given
+/// raw bytes, it answers every request with them and closes, as a port that
+/// is not an HTTP proxy at all would.
 /// </summary>
 internal sealed class ConnectProxy : IAsyncDisposable
 {
@@ -25,16 +27,22 @@ internal sealed class ConnectProxy : IAsyncDisposable
     private readonly X509Certificate2? interceptWith;
     private readonly bool refuse;
     private readonly string? requireBasic;
+    private readonly byte[]? answerWith;
     private readonly List<string> heads = [];
     private readonly List<Task> connections = [];
     private readonly CancellationTokenSource stopping = new();
     private readonly Task accepting;
 
-    public ConnectProxy(X509Certificate2? interceptWith = null, bool refuse = false, string? requireBasic = null)
+    public ConnectProxy(
+        X509Certificate2? interceptWith = null,
+        bool refuse = false,
+        string? requireBasic = null,
+        byte[]? answerWith = null)
     {
         this.interceptWith = interceptWith;
         this.refuse = refuse;
         this.requireBasic = requireBasic;
+        this.answerWith = answerWith;
         listener.Start(16);
         Port = ((IPEndPoint)listener.LocalEndpoint).Port;
         accepting = AcceptAsync();
@@ -111,6 +119,12 @@ internal sealed class ConnectProxy : IAsyncDisposable
             lock (heads)
             {
                 heads.Add(head);
+            }
+
+            if (answerWith is not null)
+            {
+                await stream.WriteAsync(answerWith, limit.Token);
+                return;
             }
 
             string[] requestLine = head[..head.IndexOf("\r\n", StringComparison.Ordinal)].Split(' ');

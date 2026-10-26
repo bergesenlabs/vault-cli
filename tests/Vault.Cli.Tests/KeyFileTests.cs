@@ -384,6 +384,47 @@ public sealed class KeyFileTests : IDisposable
     }
 
     /// <summary>
+    /// A FIFO swapped in between the inspection and the open: the open sees a
+    /// different file, so the attempt starts again from the inspection,
+    /// which finds the FIFO and refuses it before a second open.
+    /// </summary>
+    [Fact]
+    public void AFifoSwappedInAfterTheInspectionIsRefusedByTheNextInspection()
+    {
+        KeyFileStatus fifo = ScriptedKeyFileSystem.File(2) with { Kind = KeyFileKind.Fifo };
+        ScriptedKeyFileSystem files = new(
+            1000,
+            [ScriptedKeyFileSystem.File(1), fifo],
+            [fifo],
+            Encoding.ASCII.GetBytes(key));
+
+        CliFailure failure = Assert.Throws<CliFailure>(() => KeyFile.Read("/k", CliArguments.KeyFileOption, files));
+
+        Assert.Contains("is a FIFO, not a regular file", failure.Message, StringComparison.Ordinal);
+        Assert.Equal((2, 1, 1), (files.PathStatCalls, files.HandleStatCalls, files.Opens));
+    }
+
+    /// <summary>
+    /// A non-regular file with the inspected file's own identity, which inode
+    /// reuse could produce, is refused by the check on the handle, with no
+    /// second inspection.
+    /// </summary>
+    [Fact]
+    public void ANonRegularHandleWithTheInspectedIdentityIsRefused()
+    {
+        ScriptedKeyFileSystem files = new(
+            1000,
+            [ScriptedKeyFileSystem.File(1)],
+            [ScriptedKeyFileSystem.File(1) with { Kind = KeyFileKind.Fifo }],
+            Encoding.ASCII.GetBytes(key));
+
+        CliFailure failure = Assert.Throws<CliFailure>(() => KeyFile.Read("/k", CliArguments.KeyFileOption, files));
+
+        Assert.Contains("is a FIFO, not a regular file", failure.Message, StringComparison.Ordinal);
+        Assert.Equal((1, 1, 1), (files.PathStatCalls, files.HandleStatCalls, files.Opens));
+    }
+
+    /// <summary>
     /// The same inode on another device is another file.
     /// </summary>
     [Fact]

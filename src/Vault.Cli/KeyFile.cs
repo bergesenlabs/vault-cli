@@ -13,8 +13,10 @@ namespace Vault.Cli;
 /// A symbolic link is followed and every check applies to its target. The
 /// target is inspected before it is opened, so a FIFO found there is refused
 /// without being opened. On Linux the open itself does not wait, so a FIFO
-/// swapped in after the inspection cannot block the CLI either; it opens at
-/// once and is refused by what follows. The opened file is inspected again
+/// swapped in after the inspection cannot block the CLI either: it opens at
+/// once, is a different file from the one inspected, and the retry below
+/// inspects it and refuses it. One that kept the inspected file's identity
+/// would be refused by the same check on the handle. The opened file is inspected again
 /// and must be the same file: an atomic replacement landing between the two
 /// costs a retry from the start, and a file swapped under every one of
 /// <see cref="Attempts"/> attempts is refused rather than read.

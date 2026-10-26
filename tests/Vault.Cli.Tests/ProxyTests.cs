@@ -149,8 +149,11 @@ public sealed class ProxyTests
 
         CliRun run = await Run(certificate, origin, (CliProxy.Variable, proxy.Address));
 
+        Assert.Equal(
+            $"vault: the TLS handshake through the proxy {CliProxy.Variable} names failed: the endpoint's"
+                + " certificate, or one the proxy presented in its place, is not trusted, or the proxy's own TLS failed\n",
+            run.Stderr);
         Assert.Equal(102, run.ExitCode);
-        Assert.Contains("certificate", run.Stderr, StringComparison.Ordinal);
         Assert.Single(await proxy.HeadsAsync());
         Assert.Equal(0, proxy.InterceptedApplicationBytes);
         Assert.Empty(await origin.ConnectionsAsync());
@@ -207,6 +210,53 @@ public sealed class ProxyTests
             $"vault: the host name of the proxy {CliProxy.LowerVariable} names could not be resolved\n",
             run.Stderr);
         Assert.Equal(102, run.ExitCode);
+    }
+
+    /// <summary>
+    /// A proxy variable that names something other than an HTTP proxy, a
+    /// TLS port or an SSH server, answers the <c>CONNECT</c> with bytes that
+    /// are not HTTP, read as an invalid response or as one that ended early
+    /// depending on its length and the platform. Either is the proxy's
+    /// failure, 102, named as such, and not the server's 110.
+    /// </summary>
+    [Theory]
+    [InlineData("tls alert", "15030100020246")]
+    [InlineData("ssh banner", "5353482D322E302D4F70656E5353480D0A")]
+    [InlineData("socks reply", "05FF")]
+    [InlineData("an invalid status line", "485454502F312E3120626F67757320737461747573206C696E650D0A0D0A")]
+    public async Task AProxyThatIsNotAnHttpProxyIsNamedAs102(string name, string hex)
+    {
+        _ = name;
+        using X509Certificate2 certificate = TestCertificates.CreateServerCertificate();
+        await using TlsServer origin = new(certificate, _ => TlsServer.Json("{\"value\":\"must not\"}"));
+        await using ConnectProxy proxy = new(answerWith: Convert.FromHexString(hex));
+
+        CliRun run = await Run(certificate, origin, (CliProxy.Variable, proxy.Address));
+
+        Assert.Equal(
+            $"vault: no complete HTTP response came back through the proxy {CliProxy.Variable} names;"
+                + " check that it names an HTTP proxy, not a TLS or other port\n",
+            run.Stderr);
+        Assert.Equal(102, run.ExitCode);
+        Assert.Empty(await origin.ConnectionsAsync());
+    }
+
+    /// <summary>
+    /// The control for the test above: the same bytes from the endpoint
+    /// itself, reached direct over a TLS connection it trusts, are the
+    /// server's malformed response, 110.
+    /// </summary>
+    [Fact]
+    public async Task TheSameBytesFromTheEndpointDirectAreTheServers110()
+    {
+        using X509Certificate2 certificate = TestCertificates.CreateServerCertificate();
+        await using TlsServer origin = new(certificate, _ => "SSH-2.0-OpenSSH\r\n");
+
+        CliRun run = await Run(certificate, origin);
+
+        Assert.Equal("vault: the server's response was not valid HTTP\n", run.Stderr);
+        Assert.Equal(110, run.ExitCode);
+        Assert.NotNull(Assert.Single(await origin.ConnectionsAsync()).RequestHead);
     }
 
     /// <summary>

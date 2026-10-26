@@ -103,8 +103,10 @@ internal sealed partial class PosixKeyFileSystem : KeyFileSystem
     /// <c>O_RDONLY | O_NOCTTY | O_NONBLOCK | O_CLOEXEC</c>, with the values
     /// Linux gives them on x64, Arm64, and Arm. <c>O_NONBLOCK</c> is the one
     /// that matters: a FIFO swapped in after the inspection opens at once
-    /// instead of waiting for a writer, and the inspection of the opened
-    /// handle then refuses it. On a regular file it changes nothing.
+    /// instead of waiting for a writer. It is then a different file from the
+    /// one inspected, so <see cref="KeyFile"/> starts the attempt again from
+    /// the inspection, which finds the FIFO and refuses it. On a regular file
+    /// the flag changes nothing.
     /// </summary>
     private const int ReadOnlyNonBlocking = 0x0 | 0x100 | 0x800 | 0x80000;
 

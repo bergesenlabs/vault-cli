@@ -89,10 +89,7 @@ internal static class RestRequest
         ArgumentNullException.ThrowIfNull(budget);
         for (int attempt = 1; ; attempt++)
         {
-            // Every attempt after the first follows a 429, which only the
-            // endpoint answers, so the endpoint has been reached through
-            // whatever proxy there is.
-            Attempt answer = await AttemptAsync(handler, requestUri, token, interrupt, timeout, proxyVariable, attempt > 1);
+            Attempt answer = await AttemptAsync(handler, requestUri, token, interrupt, timeout, proxyVariable);
             if (answer.Body is not null)
             {
                 return answer.Body;
@@ -125,8 +122,7 @@ internal static class RestRequest
         string token,
         CliInterrupt interrupt,
         TimeSpan timeout,
-        string? proxyVariable,
-        bool reachedBefore)
+        string? proxyVariable)
     {
         using CancellationTokenSource deadline = new(timeout);
         using CancellationTokenSource linked = CancellationTokenSource.CreateLinkedTokenSource(
@@ -187,13 +183,13 @@ internal static class RestRequest
             throw Transport(HttpRequestError.Unknown, proxyVariable, BeforeEndpoint());
         }
 
-        // Whether a failure came before anything reached the endpoint through
-        // the proxy: no earlier attempt was answered, no response arrived on
-        // this one, and no connection carrying it got past the tunnel.
+        // Whether this attempt failed before anything reached the endpoint
+        // through the proxy: no response arrived and its connection, which is
+        // never a reused one, did not get past the tunnel. An earlier attempt
+        // proves nothing about this one's connection.
         bool BeforeEndpoint()
         {
             return proxyVariable is not null
-                && !reachedBefore
                 && !responded
                 && !request.Options.TryGetValue(CliTransport.ReachedEndpoint, out _);
         }

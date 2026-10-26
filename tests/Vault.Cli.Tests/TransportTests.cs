@@ -294,6 +294,7 @@ public sealed class TransportTests
         Assert.Null(handler.SslOptions.RemoteCertificateValidationCallback);
         Assert.Null(handler.SslOptions.CertificateChainPolicy);
         Assert.NotNull(handler.PlaintextStreamFilter);
+        Assert.Equal(TimeSpan.Zero, handler.PooledConnectionLifetime);
         Assert.Equal(TimeSpan.FromSeconds(30), CliTransport.Timeout);
     }
 

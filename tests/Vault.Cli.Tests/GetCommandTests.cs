@@ -889,24 +889,14 @@ public sealed class GetCommandTests
             { Before, HttpRequestError.HttpProtocolError, 102, NotHttp },
             { Before, HttpRequestError.ConfigurationLimitExceeded, 102, NotHttp },
             { After, HttpRequestError.ConnectionError, 102, "could not connect to " + Proxy },
-            { After, HttpRequestError.ResponseEnded, 102, "the connection to the endpoint through " + Proxy + " failed" },
+            { After, HttpRequestError.ResponseEnded, 102, NotHttp },
             { After, HttpRequestError.Unknown, 102, "the connection to the endpoint through " + Proxy + " failed" },
-            { After, HttpRequestError.InvalidResponse, 110, "the server's response was not valid HTTP" },
-            { After, HttpRequestError.HttpProtocolError, 110, "the server's response was not valid HTTP" },
-            { After, HttpRequestError.ConfigurationLimitExceeded, 110, "the server's response was not valid HTTP" },
+            { After, HttpRequestError.InvalidResponse, 102, NotHttp },
+            { After, HttpRequestError.HttpProtocolError, 102, NotHttp },
+            { After, HttpRequestError.ConfigurationLimitExceeded, 102, NotHttp },
         };
     }
 
-    /// <summary>
-    /// Every transport error maps to one code and one whole line, direct and
-    /// through a proxy. Through a proxy, what changes the answer is whether
-    /// the endpoint had been reached: before it, only the proxy can have
-    /// answered; after a 429, which only the endpoint sends, a reply that is
-    /// not HTTP is the server's again and an early end is the connection's.
-    /// The stub stands in for the handler, so nothing marks a connection as
-    /// having reached the endpoint, and an earlier answered attempt is the
-    /// only evidence there is.
-    /// </summary>
     /// <summary>
     /// A body that ends early through a proxy, after the response arrived,
     /// is the connection's failure and is not blamed on the proxy setting: a
@@ -932,6 +922,15 @@ public sealed class GetCommandTests
         Assert.Equal(102, run.ExitCode);
     }
 
+    /// <summary>
+    /// Every transport error maps to one code and one whole line, direct and
+    /// through a proxy. The stub stands in for the handler, so nothing marks
+    /// a connection as having reached the endpoint and no response arrives:
+    /// through a proxy that is a failure before the endpoint, which only the
+    /// proxy can have caused. An earlier attempt answered with a 429 does not
+    /// change that, because every attempt opens its own connection and is
+    /// judged by it alone.
+    /// </summary>
     [Theory]
     [MemberData(nameof(TransportErrors))]
     public async Task ATransportErrorMapsByItsKind(string route, HttpRequestError error, int expected, string line)

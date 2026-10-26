@@ -77,24 +77,29 @@ internal static class CliTransport
             AutomaticDecompression = DecompressionMethods.None,
             ActivityHeadersPropagator = null,
             PlaintextStreamFilter = MarkReachedEndpoint,
+            PooledConnectionLifetime = TimeSpan.Zero,
         };
     }
 
     /// <summary>
     /// The handler calls this for each new connection once its stream is
     /// usable: for the endpoint, after TLS, carrying the request that opened
-    /// it; for a proxy, carrying the handler's own <c>CONNECT</c> request,
-    /// which is not marked. The stream is returned unchanged.
+    /// it. A proxy's connection carries the handler's own <c>CONNECT</c>
+    /// request, a separate object, so marking it never reaches the CLI's
+    /// request. The stream is returned unchanged.
     /// </summary>
+    /// <remarks>
+    /// A connection is never reused (<c>PooledConnectionLifetime</c> is zero),
+    /// so every attempt, a retry after a 429 included, opens its own and is
+    /// marked or not by what happened to it, never by an earlier attempt's
+    /// tunnel. That also means the handler never resends a request on its
+    /// own after a reused connection fails, which it otherwise would.
+    /// </remarks>
     private static ValueTask<Stream> MarkReachedEndpoint(
         SocketsHttpPlaintextStreamFilterContext context,
         CancellationToken cancellationToken)
     {
-        if (context.InitialRequestMessage.Method != HttpMethod.Connect)
-        {
-            context.InitialRequestMessage.Options.Set(ReachedEndpoint, true);
-        }
-
+        context.InitialRequestMessage.Options.Set(ReachedEndpoint, true);
         return ValueTask.FromResult(context.PlaintextStream);
     }
 

@@ -16,8 +16,8 @@ namespace Vault.Cli.Tests;
 /// then presents that certificate itself, as a TLS-terminating proxy does.
 /// Told to refuse, it answers every <c>CONNECT</c> with 403. Given Basic
 /// credentials, it answers a <c>CONNECT</c> without them with 407. Given
-/// raw bytes, it answers every request with them and closes, as a port that
-/// is not an HTTP proxy at all would.
+/// raw bytes, it answers with them and closes, as a port that is not an
+/// HTTP proxy at all would, on every connection from the numbered one on.
 /// </summary>
 internal sealed class ConnectProxy : IAsyncDisposable
 {
@@ -28,6 +28,8 @@ internal sealed class ConnectProxy : IAsyncDisposable
     private readonly bool refuse;
     private readonly string? requireBasic;
     private readonly byte[]? answerWith;
+    private readonly int answerFromConnection;
+    private int served;
     private readonly List<string> heads = [];
     private readonly List<Task> connections = [];
     private readonly CancellationTokenSource stopping = new();
@@ -37,12 +39,14 @@ internal sealed class ConnectProxy : IAsyncDisposable
         X509Certificate2? interceptWith = null,
         bool refuse = false,
         string? requireBasic = null,
-        byte[]? answerWith = null)
+        byte[]? answerWith = null,
+        int answerFromConnection = 1)
     {
         this.interceptWith = interceptWith;
         this.refuse = refuse;
         this.requireBasic = requireBasic;
         this.answerWith = answerWith;
+        this.answerFromConnection = answerFromConnection;
         listener.Start(16);
         Port = ((IPEndPoint)listener.LocalEndpoint).Port;
         accepting = AcceptAsync();
@@ -121,7 +125,7 @@ internal sealed class ConnectProxy : IAsyncDisposable
                 heads.Add(head);
             }
 
-            if (answerWith is not null)
+            if (answerWith is not null && Interlocked.Increment(ref served) >= answerFromConnection)
             {
                 await stream.WriteAsync(answerWith, limit.Token);
                 return;

@@ -40,15 +40,7 @@ internal static class CliTransport
 
     public const string UserAgentProduct = "vault-cli";
 
-    /// <summary>
-    /// Set on a request once a connection carrying it has reached the
-    /// endpoint: after TLS with the endpoint, through the proxy's tunnel when
-    /// there is one. It decides nothing about the request. It only decides
-    /// which host a later failure is reported against, because the handler
-    /// reports a <c>CONNECT</c> answered by something that is not an HTTP
-    /// proxy with the same error as a malformed response from the endpoint.
-    /// </summary>
-    public static readonly HttpRequestOptionsKey<bool> ReachedEndpoint = new("vault-cli.reached-endpoint");
+    private const string EndpointReachProperty = "vault-cli.endpoint-reach";
 
     /// <summary>
     /// <c>vault-cli/MAJOR.MINOR.PATCH</c>. The server records it as it records
@@ -65,7 +57,8 @@ internal static class CliTransport
     /// </summary>
     public static SocketsHttpHandler CreateHandler(IWebProxy? proxy)
     {
-        return new SocketsHttpHandler
+        EndpointReach reach = new();
+        SocketsHttpHandler handler = new()
         {
             UseProxy = proxy is not null,
             Proxy = proxy,
@@ -76,31 +69,27 @@ internal static class CliTransport
             PreAuthenticate = false,
             AutomaticDecompression = DecompressionMethods.None,
             ActivityHeadersPropagator = null,
-            PlaintextStreamFilter = MarkReachedEndpoint,
+            PlaintextStreamFilter = (context, _) =>
+            {
+                reach.Opened(context.InitialRequestMessage.Method == HttpMethod.Connect);
+                return ValueTask.FromResult(context.PlaintextStream);
+            },
             PooledConnectionLifetime = TimeSpan.Zero,
         };
+        handler.Properties[EndpointReachProperty] = reach;
+        return handler;
     }
 
     /// <summary>
-    /// The handler calls this for each new connection once its stream is
-    /// usable: for the endpoint, after TLS, carrying the request that opened
-    /// it. A proxy's connection carries the handler's own <c>CONNECT</c>
-    /// request, a separate object, so marking it never reaches the CLI's
-    /// request. The stream is returned unchanged.
+    /// What the handler's newest connection reached, or <see langword="null"/>
+    /// for a handler this class did not build.
     /// </summary>
-    /// <remarks>
-    /// A connection is never reused (<c>PooledConnectionLifetime</c> is zero),
-    /// so every attempt, a retry after a 429 included, opens its own and is
-    /// marked or not by what happened to it, never by an earlier attempt's
-    /// tunnel. That also means the handler never resends a request on its
-    /// own after a reused connection fails, which it otherwise would.
-    /// </remarks>
-    private static ValueTask<Stream> MarkReachedEndpoint(
-        SocketsHttpPlaintextStreamFilterContext context,
-        CancellationToken cancellationToken)
+    public static EndpointReach? ReachOf(HttpMessageHandler handler)
     {
-        context.InitialRequestMessage.Options.Set(ReachedEndpoint, true);
-        return ValueTask.FromResult(context.PlaintextStream);
+        return handler is SocketsHttpHandler sockets
+            && sockets.Properties.TryGetValue(EndpointReachProperty, out object? value)
+            ? value as EndpointReach
+            : null;
     }
 
     private static string Version()
@@ -108,5 +97,48 @@ internal static class CliTransport
         Version version = typeof(CliTransport).Assembly.GetName().Version
             ?? throw new InvalidOperationException("The CLI assembly carries no version.");
         return $"{version.Major}.{version.Minor}.{version.Build}";
+    }
+}
+
+/// <summary>
+/// Whether the handler's newest connection reached the endpoint. It decides
+/// nothing about a request; it decides only which host a failure is
+/// reported against, because the handler reports a <c>CONNECT</c> answered by
+/// something that is not an HTTP proxy with the same error as a malformed
+/// response from the endpoint.
+/// </summary>
+/// <remarks>
+/// <para>
+/// The handler's stream filter runs for every new connection once its stream
+/// is usable. For the endpoint that is after TLS, and the connection carries
+/// the CLI's request, which marks the endpoint reached. For a proxy it is as
+/// the tunnel's connection opens, and the connection carries the handler's
+/// own <c>CONNECT</c>, which marks a new tunnel starting and clears the mark.
+/// </para>
+/// <para>
+/// It is kept per connection, not per request, because the handler resends a
+/// request on a new connection by itself when one closes before any response
+/// byte, a few times within one attempt. Each such resend opens a new tunnel,
+/// which clears the mark, so a resend is judged by its own connection and
+/// never by an earlier one's. Connections are not reused, and the CLI has one
+/// request in flight per handler, so the newest connection is the one the
+/// failing request was on.
+/// </para>
+/// </remarks>
+internal sealed class EndpointReach
+{
+    private volatile bool reached;
+
+    public bool Reached => reached;
+
+    /// <summary>Forgets earlier connections, at the start of an attempt.</summary>
+    public void Reset()
+    {
+        reached = false;
+    }
+
+    public void Opened(bool tunnel)
+    {
+        reached = !tunnel;
     }
 }

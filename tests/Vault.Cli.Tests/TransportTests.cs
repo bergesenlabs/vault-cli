@@ -78,6 +78,62 @@ public sealed class TransportTests
     }
 
     /// <summary>
+    /// The CLI's retry after a 429 opens a new connection though the endpoint
+    /// kept the first one open: each connection carries one request.
+    /// </summary>
+    [Fact]
+    public async Task ARetryOpensANewConnectionEvenWhenTheEndpointKeepsItOpen()
+    {
+        int answered = 0;
+        using X509Certificate2 certificate = TestCertificates.CreateServerCertificate();
+        await using TlsServer server = new(
+            certificate,
+            _ => Interlocked.Increment(ref answered) == 1
+                ? TlsServer.Json("{}", 429, "Retry-After: 0\r\n", close: false)
+                : TlsServer.Json("{\"value\":\"second\"}", close: false),
+            keepAlive: true);
+
+        CliRun run = await CliHarness.RunAsync(
+            CliHarness.Environment(CliHarness.IssuedKey(), (CliEndpoint.Variable, server.Origin)),
+            proxy => TestCertificates.TrustingHandler(certificate, proxy),
+            null,
+            null,
+            CliHarness.Get());
+
+        Assert.True(run.ExitCode == 0, run.Stderr);
+        ServedConnection[] connections = await server.ConnectionsAsync();
+        Assert.Equal(2, connections.Length);
+        Assert.All(connections, connection => Assert.Equal(1, connection.Requests));
+    }
+
+    /// <summary>
+    /// The handler resends a request on a new connection by itself when one
+    /// closes before any byte of a response, and docs/cli.md says so. Every
+    /// resend goes to the configured origin, and they are bounded: an
+    /// endpoint that reads every request and closes sees at most four.
+    /// </summary>
+    [Fact]
+    public async Task TheHandlersOwnResendsAreBoundedAndGoToTheOrigin()
+    {
+        using X509Certificate2 certificate = TestCertificates.CreateServerCertificate();
+        await using TlsServer server = new(certificate, _ => string.Empty);
+        string key = CliHarness.IssuedKey();
+
+        CliRun run = await CliHarness.RunAsync(
+            CliHarness.Environment(key, (CliEndpoint.Variable, server.Origin)),
+            proxy => TestCertificates.TrustingHandler(certificate, proxy),
+            null,
+            null,
+            CliHarness.Get());
+
+        Assert.Equal("vault: the connection to the endpoint failed\n", run.Stderr);
+        Assert.Equal(102, run.ExitCode);
+        ServedConnection[] connections = await server.ConnectionsAsync();
+        Assert.InRange(connections.Length, 1, 4);
+        Assert.All(connections, connection => Assert.Contains($"Authorization: Bearer {key}", connection.RequestHead, StringComparison.Ordinal));
+    }
+
+    /// <summary>
     /// The control for the test above: the same server, the same activity,
     /// and a handler with the default propagator does put trace context on
     /// the wire, so its absence there is the CLI's doing and not a blind spot.

@@ -924,12 +924,14 @@ public sealed class GetCommandTests
 
     /// <summary>
     /// Every transport error maps to one code and one whole line, direct and
-    /// through a proxy. The stub stands in for the handler, so nothing marks
-    /// a connection as having reached the endpoint and no response arrives:
+    /// through a proxy. The stub stands in for the handler, so no connection
+    /// is ever marked as having reached the endpoint and no response arrives:
     /// through a proxy that is a failure before the endpoint, which only the
     /// proxy can have caused. An earlier attempt answered with a 429 does not
-    /// change that, because every attempt opens its own connection and is
-    /// judged by it alone.
+    /// change that, which shows only that the CLI carries no state from one
+    /// attempt to the next; that each attempt has a connection of its own is
+    /// shown on real sockets by the retry tests in <c>ProxyTests</c> and
+    /// <c>TransportTests</c>.
     /// </summary>
     [Theory]
     [MemberData(nameof(TransportErrors))]

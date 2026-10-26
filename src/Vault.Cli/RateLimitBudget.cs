@@ -18,9 +18,12 @@ namespace Vault.Cli;
 /// the server's window reopens would only be refused again.
 /// </para>
 /// <para>
-/// Only a 429 is retried. Every other refusal is an answer waiting cannot
-/// change, and a transport failure is not retried either, so nothing is
-/// resent that might have reached the server already. Waiting goes through
+/// Only a 429 is retried by the CLI. Every other refusal is an answer
+/// waiting cannot change, and the CLI does not retry a transport failure.
+/// The handler underneath does resend a request on a new connection when one
+/// closes before any byte of a response, a few times within one attempt and
+/// its deadline, so the server may see a request more than once without
+/// having answered it; that is the handler's, not an attempt. Waiting goes through
 /// the injected <see cref="TimeProvider"/>, and an interrupt during a wait
 /// ends the run with 115 before any further request.
 /// </para>

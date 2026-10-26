@@ -322,6 +322,64 @@ public sealed class ProxyTests
     }
 
     /// <summary>
+    /// The handler resends a request by itself, on a new connection, when one
+    /// closes before any byte of a response. Through a proxy each resend opens
+    /// a new tunnel. Here the first tunnel reaches the endpoint, which reads
+    /// the request and closes, and the resend's <c>CONNECT</c> is answered
+    /// with an SSH banner: the proxy's 102, judged by the resend's own
+    /// connection and not by the first one's.
+    /// </summary>
+    [Fact]
+    public async Task AHandlerResendIsJudgedByItsOwnConnection()
+    {
+        using X509Certificate2 certificate = TestCertificates.CreateServerCertificate();
+        await using TlsServer origin = new(certificate, _ => string.Empty);
+        await using ConnectProxy proxy = new(
+            answerWith: Convert.FromHexString("5353482D322E302D4F70656E5353480D0A"),
+            answerFromConnection: 2);
+
+        CliRun run = await Run(certificate, origin, (CliProxy.Variable, proxy.Address));
+
+        Assert.Equal(
+            $"vault: no complete HTTP response came back through the proxy {CliProxy.Variable} names;"
+                + " check that it names an HTTP proxy, not a TLS or other port\n",
+            run.Stderr);
+        Assert.Equal(102, run.ExitCode);
+        Assert.Equal(2, (await proxy.HeadsAsync()).Length);
+        Assert.Single(await origin.ConnectionsAsync());
+    }
+
+    /// <summary>
+    /// Connections are never reused, even by an endpoint that keeps them
+    /// open. A 429 the endpoint answers on a kept-alive connection is
+    /// followed, through a working tunnel, by a reply that is not HTTP on the
+    /// retry: that retry opened its own tunnel and reached the endpoint, so
+    /// the reply is the server's 110. Reusing the first connection would have
+    /// left the retry unmarked and blamed the proxy.
+    /// </summary>
+    [Fact]
+    public async Task ARetryThroughAWorkingTunnelOpensItsOwnConnection()
+    {
+        int answered = 0;
+        using X509Certificate2 certificate = TestCertificates.CreateServerCertificate();
+        await using TlsServer origin = new(
+            certificate,
+            _ => Interlocked.Increment(ref answered) == 1
+                ? TlsServer.Json("{}", 429, "Retry-After: 0\r\n", close: false)
+                : "SSH-2.0-OpenSSH\r\n",
+            keepAlive: true);
+        await using ConnectProxy proxy = new();
+
+        CliRun run = await Run(certificate, origin, (CliProxy.Variable, proxy.Address));
+
+        Assert.Equal("vault: the server's response was not valid HTTP\n", run.Stderr);
+        Assert.Equal(110, run.ExitCode);
+        Assert.Equal(2, (await proxy.HeadsAsync()).Length);
+        Assert.All(await origin.ConnectionsAsync(), connection => Assert.Equal(1, connection.Requests));
+        Assert.Equal(2, (await origin.ConnectionsAsync()).Length);
+    }
+
+    /// <summary>
     /// A 200 whose body is cut short through a working tunnel is the
     /// connection's failure, 102, named as the endpoint's through the proxy,
     /// and not advice to check that the proxy is an HTTP proxy: one already

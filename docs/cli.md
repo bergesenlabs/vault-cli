@@ -341,8 +341,13 @@ line.
   run, shared by every request it makes. Vault asks for 60 seconds, so that is
   two waits. A 429 with no usable `Retry-After`, or one asking for more than is
   left, exits 109 at once rather than waiting, and the stderr line says which.
-  Ctrl+C during a wait exits 115. Nothing else is retried: not another
-  refusal, and not a connection that failed.
+  Ctrl+C during a wait exits 115. The CLI retries nothing else: not another
+  refusal, and not a connection that failed. Underneath, .NET's HTTP stack
+  does resend the request on a new connection by itself when a connection
+  closes before any byte of a response, up to three more times on .NET 10,
+  within the same attempt's 30 seconds. It goes to the same origin by the
+  same route, so the server can see a request more than once without having
+  answered it.
 - **A 30-second budget** for each attempt, from connecting to the last byte of
   the response. A wait a 429 asks for does not count against it. Expiry exits
   102, unless the server's refusal had already arrived, whose status then

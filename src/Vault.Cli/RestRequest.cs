@@ -9,8 +9,11 @@ namespace Vault.Cli;
 /// </summary>
 /// <remarks>
 /// <para>
-/// One request is sent, and sent again only after a 429 that
-/// <see cref="RateLimitBudget"/> admits. A redirect is not followed, so the
+/// The CLI sends the request again only after a 429 that
+/// <see cref="RateLimitBudget"/> admits. Underneath, the handler itself
+/// resends it on a new connection, a few times within one attempt, when a
+/// connection closes before any byte of a response; that goes to the same
+/// origin by the same route. A redirect is not followed, so the
 /// <c>Authorization</c> header never reaches an origin other than the
 /// configured one.
 /// </para>
@@ -132,6 +135,8 @@ internal static class RestRequest
         using HttpRequestMessage request = new(HttpMethod.Get, requestUri);
         request.Headers.Authorization = new AuthenticationHeaderValue(BearerScheme, token);
         request.Headers.TryAddWithoutValidation("User-Agent", CliTransport.UserAgent);
+        EndpointReach? reach = CliTransport.ReachOf(handler);
+        reach?.Reset();
         bool responded = false;
 
         try
@@ -183,15 +188,16 @@ internal static class RestRequest
             throw Transport(HttpRequestError.Unknown, proxyVariable, BeforeEndpoint());
         }
 
-        // Whether this attempt failed before anything reached the endpoint
-        // through the proxy: no response arrived and its connection, which is
-        // never a reused one, did not get past the tunnel. An earlier attempt
-        // proves nothing about this one's connection.
+        // Whether the failure came before anything reached the endpoint
+        // through the proxy: no response arrived, and the newest connection,
+        // the one the request failed on, did not get past its tunnel. An
+        // earlier connection, in this attempt or another, proves nothing
+        // about that one.
         bool BeforeEndpoint()
         {
             return proxyVariable is not null
                 && !responded
-                && !request.Options.TryGetValue(CliTransport.ReachedEndpoint, out _);
+                && !(reach?.Reached ?? false);
         }
     }
 

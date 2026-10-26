@@ -319,8 +319,10 @@ line.
   through it, so TLS and the certificate check still run end to end with
   Vault. A proxy that answers with its own certificate fails that check, 102,
   and one that refuses the tunnel, cannot be reached, or answers with
-  something that is not HTTP is 102 too, with a line that names the proxy's
-  variable rather than blaming the endpoint. The proxy is `http://` or
+  something that is not HTTP before the tunnel reaches Vault is 102 too, with
+  a line that names the proxy's variable rather than blaming the endpoint.
+  Once the tunnel has reached Vault, Vault's own replies are judged as they
+  are without a proxy. The proxy is `http://` or
   `https://`, or a bare `host:port`, which is read as `http://`; anything else
   is 100. A user name and password in it are sent to the proxy only when it
   asks, and never appear in a diagnostic. Set but empty means no proxy.

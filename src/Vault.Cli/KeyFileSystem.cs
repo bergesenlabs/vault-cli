@@ -105,8 +105,9 @@ internal sealed partial class PosixKeyFileSystem : KeyFileSystem
     /// that matters: a FIFO swapped in after the inspection opens at once
     /// instead of waiting for a writer. It is then a different file from the
     /// one inspected, so <see cref="KeyFile"/> starts the attempt again from
-    /// the inspection, which finds the FIFO and refuses it. On a regular file
-    /// the flag changes nothing.
+    /// the inspection, which finds the FIFO and refuses it, or refuses the
+    /// file as replaced when that was the last attempt. On a regular file the
+    /// flag changes nothing.
     /// </summary>
     private const int ReadOnlyNonBlocking = 0x0 | 0x100 | 0x800 | 0x80000;
 

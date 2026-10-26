@@ -859,25 +859,106 @@ public sealed class GetCommandTests
         Assert.DoesNotContain("partial", run.StdoutText, StringComparison.Ordinal);
     }
 
-    [Theory]
-    [InlineData(HttpRequestError.NameResolutionError, 102)]
-    [InlineData(HttpRequestError.ConnectionError, 102)]
-    [InlineData(HttpRequestError.SecureConnectionError, 102)]
-    [InlineData(HttpRequestError.ResponseEnded, 102)]
-    [InlineData(HttpRequestError.Unknown, 102)]
-    [InlineData(HttpRequestError.InvalidResponse, 110)]
-    [InlineData(HttpRequestError.HttpProtocolError, 110)]
-    [InlineData(HttpRequestError.ConfigurationLimitExceeded, 110)]
-    public async Task ATransportErrorMapsByItsKind(HttpRequestError error, int expected)
+    public static TheoryData<string, HttpRequestError, int, string> TransportErrors()
+    {
+        const string Direct = "direct";
+        const string Before = "through a proxy, before the endpoint";
+        const string After = "through a proxy, after the endpoint answered";
+        const string Proxy = "the proxy HTTPS_PROXY names";
+        const string NotHttp = "no complete HTTP response came back through " + Proxy
+            + "; check that it names an HTTP proxy, not a TLS or other port";
+        const string ProxiedTls = "the TLS handshake through " + Proxy + " failed: the endpoint's certificate,"
+            + " or one the proxy presented in its place, is not trusted, or the proxy's own TLS failed";
+        return new()
+        {
+            { Direct, HttpRequestError.NameResolutionError, 102, "the endpoint's host name could not be resolved" },
+            { Direct, HttpRequestError.ConnectionError, 102, "could not connect to the endpoint" },
+            { Direct, HttpRequestError.SecureConnectionError, 102, "the TLS handshake failed, or the server's certificate is not trusted" },
+            { Direct, HttpRequestError.ResponseEnded, 102, "the connection to the endpoint failed" },
+            { Direct, HttpRequestError.Unknown, 102, "the connection to the endpoint failed" },
+            { Direct, HttpRequestError.InvalidResponse, 110, "the server's response was not valid HTTP" },
+            { Direct, HttpRequestError.HttpProtocolError, 110, "the server's response was not valid HTTP" },
+            { Direct, HttpRequestError.ConfigurationLimitExceeded, 110, "the server's response was not valid HTTP" },
+            { Before, HttpRequestError.NameResolutionError, 102, "the host name of " + Proxy + " could not be resolved" },
+            { Before, HttpRequestError.ConnectionError, 102, "could not connect to " + Proxy },
+            { Before, HttpRequestError.SecureConnectionError, 102, ProxiedTls },
+            { Before, HttpRequestError.ProxyTunnelError, 102, Proxy + " did not open a tunnel to the endpoint" },
+            { Before, HttpRequestError.ResponseEnded, 102, NotHttp },
+            { Before, HttpRequestError.Unknown, 102, "the connection to the endpoint through " + Proxy + " failed" },
+            { Before, HttpRequestError.InvalidResponse, 102, NotHttp },
+            { Before, HttpRequestError.HttpProtocolError, 102, NotHttp },
+            { Before, HttpRequestError.ConfigurationLimitExceeded, 102, NotHttp },
+            { After, HttpRequestError.ConnectionError, 102, "could not connect to " + Proxy },
+            { After, HttpRequestError.ResponseEnded, 102, "the connection to the endpoint through " + Proxy + " failed" },
+            { After, HttpRequestError.Unknown, 102, "the connection to the endpoint through " + Proxy + " failed" },
+            { After, HttpRequestError.InvalidResponse, 110, "the server's response was not valid HTTP" },
+            { After, HttpRequestError.HttpProtocolError, 110, "the server's response was not valid HTTP" },
+            { After, HttpRequestError.ConfigurationLimitExceeded, 110, "the server's response was not valid HTTP" },
+        };
+    }
+
+    /// <summary>
+    /// Every transport error maps to one code and one whole line, direct and
+    /// through a proxy. Through a proxy, what changes the answer is whether
+    /// the endpoint had been reached: before it, only the proxy can have
+    /// answered; after a 429, which only the endpoint sends, a reply that is
+    /// not HTTP is the server's again and an early end is the connection's.
+    /// The stub stands in for the handler, so nothing marks a connection as
+    /// having reached the endpoint, and an earlier answered attempt is the
+    /// only evidence there is.
+    /// </summary>
+    /// <summary>
+    /// A body that ends early through a proxy, after the response arrived,
+    /// is the connection's failure and is not blamed on the proxy setting: a
+    /// response already came back through it from the endpoint.
+    /// </summary>
+    [Fact]
+    public async Task ABodyThatEndsEarlyThroughAProxyAfterTheResponseIsTheConnections()
     {
         string key = CliHarness.IssuedKey();
-        StubHandler stub = new((_, _) => throw new HttpRequestException(error, "failed for " + key));
+        StubHandler stub = new((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = StubHandler.AsJson(new StreamContent(new FailingStream(
+                "{\"value\":\"partial-"u8.ToArray(),
+                () => new HttpIOException(HttpRequestError.ResponseEnded)))),
+        }));
 
-        CliRun run = await CliHarness.RunAsync(CliHarness.Environment(key), stub, CliHarness.Get());
+        CliRun run = await CliHarness.RunAsync(
+            CliHarness.Environment(key, (CliProxy.Variable, "http://proxy.example.com:3128")),
+            stub,
+            CliHarness.Get());
 
+        Assert.Equal("vault: the connection to the endpoint through the proxy HTTPS_PROXY names failed\n", run.Stderr);
+        Assert.Equal(102, run.ExitCode);
+    }
+
+    [Theory]
+    [MemberData(nameof(TransportErrors))]
+    public async Task ATransportErrorMapsByItsKind(string route, HttpRequestError error, int expected, string line)
+    {
+        string key = CliHarness.IssuedKey();
+        bool answerFirst = route.EndsWith("answered", StringComparison.Ordinal);
+        int attempts = 0;
+        StubHandler stub = new((_, _) =>
+        {
+            if (answerFirst && Interlocked.Increment(ref attempts) == 1)
+            {
+                HttpResponseMessage limited = new(HttpStatusCode.TooManyRequests);
+                limited.Headers.RetryAfter = new System.Net.Http.Headers.RetryConditionHeaderValue(TimeSpan.Zero);
+                return Task.FromResult(limited);
+            }
+
+            throw new HttpRequestException(error, "failed for " + key);
+        });
+        Dictionary<string, string?> environment = route == "direct"
+            ? CliHarness.Environment(key)
+            : CliHarness.Environment(key, (CliProxy.Variable, "http://proxy.example.com:3128"));
+
+        CliRun run = await CliHarness.RunAsync(environment, stub, CliHarness.Get());
+
+        Assert.Equal($"vault: {line}\n", run.Stderr);
         Assert.Equal(expected, run.ExitCode);
-        Assert.NotEqual(104, run.ExitCode);
-        Assert.NotEqual(105, run.ExitCode);
+        Assert.Equal(answerFirst ? 2 : 1, stub.Requests.Count);
     }
 
     /// <summary>
@@ -1094,7 +1175,7 @@ public sealed class GetCommandTests
         }
     }
 
-    private sealed class FailingStream(byte[] prefix) : Stream
+    private sealed class FailingStream(byte[] prefix, Func<Exception>? failure = null) : Stream
     {
         private int position;
 
@@ -1122,7 +1203,7 @@ public sealed class GetCommandTests
                 return copied;
             }
 
-            throw new IOException("The connection was reset.");
+            throw failure?.Invoke() ?? new IOException("The connection was reset.");
         }
 
         public override void Flush()

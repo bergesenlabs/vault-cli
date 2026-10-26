@@ -41,6 +41,16 @@ internal static class CliTransport
     public const string UserAgentProduct = "vault-cli";
 
     /// <summary>
+    /// Set on a request once a connection carrying it has reached the
+    /// endpoint: after TLS with the endpoint, through the proxy's tunnel when
+    /// there is one. It decides nothing about the request. It only decides
+    /// which host a later failure is reported against, because the handler
+    /// reports a <c>CONNECT</c> answered by something that is not an HTTP
+    /// proxy with the same error as a malformed response from the endpoint.
+    /// </summary>
+    public static readonly HttpRequestOptionsKey<bool> ReachedEndpoint = new("vault-cli.reached-endpoint");
+
+    /// <summary>
     /// <c>vault-cli/MAJOR.MINOR.PATCH</c>. The server records it as it records
     /// every user agent, and it is an input to no decision on either side.
     /// </summary>
@@ -66,7 +76,26 @@ internal static class CliTransport
             PreAuthenticate = false,
             AutomaticDecompression = DecompressionMethods.None,
             ActivityHeadersPropagator = null,
+            PlaintextStreamFilter = MarkReachedEndpoint,
         };
+    }
+
+    /// <summary>
+    /// The handler calls this for each new connection once its stream is
+    /// usable: for the endpoint, after TLS, carrying the request that opened
+    /// it; for a proxy, carrying the handler's own <c>CONNECT</c> request,
+    /// which is not marked. The stream is returned unchanged.
+    /// </summary>
+    private static ValueTask<Stream> MarkReachedEndpoint(
+        SocketsHttpPlaintextStreamFilterContext context,
+        CancellationToken cancellationToken)
+    {
+        if (context.InitialRequestMessage.Method != HttpMethod.Connect)
+        {
+            context.InitialRequestMessage.Options.Set(ReachedEndpoint, true);
+        }
+
+        return ValueTask.FromResult(context.PlaintextStream);
     }
 
     private static string Version()

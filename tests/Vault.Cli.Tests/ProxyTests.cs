@@ -243,20 +243,74 @@ public sealed class ProxyTests
 
     /// <summary>
     /// The control for the test above: the same bytes from the endpoint
-    /// itself, reached direct over a TLS connection it trusts, are the
-    /// server's malformed response, 110.
+    /// itself, reached direct over a TLS connection it trusts, never mention
+    /// a proxy. Each is the server's malformed response, 110, or an early
+    /// end, 102, depending on its length and the platform.
     /// </summary>
-    [Fact]
-    public async Task TheSameBytesFromTheEndpointDirectAreTheServers110()
+    [Theory]
+    [InlineData("tls alert", "15030100020246")]
+    [InlineData("ssh banner", "5353482D322E302D4F70656E5353480D0A")]
+    [InlineData("socks reply", "05FF")]
+    [InlineData("an invalid status line", "485454502F312E3120626F67757320737461747573206C696E650D0A0D0A")]
+    public async Task TheSameBytesFromTheEndpointDirectAreTheEndpoints(string name, string hex)
     {
+        _ = name;
         using X509Certificate2 certificate = TestCertificates.CreateServerCertificate();
-        await using TlsServer origin = new(certificate, _ => "SSH-2.0-OpenSSH\r\n");
+        string bytes = System.Text.Encoding.Latin1.GetString(Convert.FromHexString(hex));
+        await using TlsServer origin = new(certificate, _ => bytes);
 
         CliRun run = await Run(certificate, origin);
 
+        bool malformed = run.Stderr == "vault: the server's response was not valid HTTP\n";
+        Assert.True(
+            malformed || run.Stderr == "vault: the connection to the endpoint failed\n",
+            run.Stderr);
+        Assert.Equal(malformed ? 110 : 102, run.ExitCode);
+        Assert.NotNull(Assert.Single(await origin.ConnectionsAsync()).RequestHead);
+    }
+
+    /// <summary>
+    /// Once the tunnel has reached the endpoint, the endpoint's own reply is
+    /// judged as it would be direct: one that is not HTTP is the server's
+    /// 110, not the proxy's 102, though it came through a proxy.
+    /// </summary>
+    [Fact]
+    public async Task ABadReplyFromTheEndpointThroughAWorkingTunnelIsTheServers()
+    {
+        using X509Certificate2 certificate = TestCertificates.CreateServerCertificate();
+        await using TlsServer origin = new(certificate, _ => "SSH-2.0-OpenSSH\r\n");
+        await using ConnectProxy proxy = new();
+
+        CliRun run = await Run(certificate, origin, (CliProxy.Variable, proxy.Address));
+
         Assert.Equal("vault: the server's response was not valid HTTP\n", run.Stderr);
         Assert.Equal(110, run.ExitCode);
+        Assert.Single(await proxy.HeadsAsync());
         Assert.NotNull(Assert.Single(await origin.ConnectionsAsync()).RequestHead);
+    }
+
+    /// <summary>
+    /// A 200 whose body is cut short through a working tunnel is the
+    /// connection's failure, 102, named as the endpoint's through the proxy,
+    /// and not advice to check that the proxy is an HTTP proxy: one already
+    /// answered end to end.
+    /// </summary>
+    [Fact]
+    public async Task ABodyCutShortThroughAWorkingTunnelIsNotBlamedOnTheProxySetting()
+    {
+        using X509Certificate2 certificate = TestCertificates.CreateServerCertificate();
+        await using TlsServer origin = new(
+            certificate,
+            _ => "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{\"va");
+        await using ConnectProxy proxy = new();
+
+        CliRun run = await Run(certificate, origin, (CliProxy.Variable, proxy.Address));
+
+        Assert.Equal(
+            $"vault: the connection to the endpoint through the proxy {CliProxy.Variable} names failed\n",
+            run.Stderr);
+        Assert.Equal(102, run.ExitCode);
+        Assert.Single(await proxy.HeadsAsync());
     }
 
     /// <summary>

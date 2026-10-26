@@ -89,7 +89,10 @@ internal static class RestRequest
         ArgumentNullException.ThrowIfNull(budget);
         for (int attempt = 1; ; attempt++)
         {
-            Attempt answer = await AttemptAsync(handler, requestUri, token, interrupt, timeout, proxyVariable);
+            // Every attempt after the first follows a 429, which only the
+            // endpoint answers, so the endpoint has been reached through
+            // whatever proxy there is.
+            Attempt answer = await AttemptAsync(handler, requestUri, token, interrupt, timeout, proxyVariable, attempt > 1);
             if (answer.Body is not null)
             {
                 return answer.Body;
@@ -122,7 +125,8 @@ internal static class RestRequest
         string token,
         CliInterrupt interrupt,
         TimeSpan timeout,
-        string? proxyVariable)
+        string? proxyVariable,
+        bool reachedBefore)
     {
         using CancellationTokenSource deadline = new(timeout);
         using CancellationTokenSource linked = CancellationTokenSource.CreateLinkedTokenSource(
@@ -132,10 +136,12 @@ internal static class RestRequest
         using HttpRequestMessage request = new(HttpMethod.Get, requestUri);
         request.Headers.Authorization = new AuthenticationHeaderValue(BearerScheme, token);
         request.Headers.TryAddWithoutValidation("User-Agent", CliTransport.UserAgent);
+        bool responded = false;
 
         try
         {
             using HttpResponseMessage response = await invoker.SendAsync(request, linked.Token);
+            responded = true;
             int status = (int)response.StatusCode;
             CliExitCode code = ForStatus(status);
             if (code == CliExitCode.RateLimited)
@@ -170,15 +176,26 @@ internal static class RestRequest
         }
         catch (HttpRequestException exception)
         {
-            throw Transport(exception.HttpRequestError, proxyVariable);
+            throw Transport(exception.HttpRequestError, proxyVariable, BeforeEndpoint());
         }
         catch (HttpIOException exception)
         {
-            throw Transport(exception.HttpRequestError, proxyVariable);
+            throw Transport(exception.HttpRequestError, proxyVariable, BeforeEndpoint());
         }
         catch (IOException)
         {
-            throw Transport(HttpRequestError.Unknown, proxyVariable);
+            throw Transport(HttpRequestError.Unknown, proxyVariable, BeforeEndpoint());
+        }
+
+        // Whether a failure came before anything reached the endpoint through
+        // the proxy: no earlier attempt was answered, no response arrived on
+        // this one, and no connection carrying it got past the tunnel.
+        bool BeforeEndpoint()
+        {
+            return proxyVariable is not null
+                && !reachedBefore
+                && !responded
+                && !request.Options.TryGetValue(CliTransport.ReachedEndpoint, out _);
         }
     }
 
@@ -200,21 +217,22 @@ internal static class RestRequest
     /// its variable and never its value, which may carry a password.
     /// </summary>
     /// <remarks>
-    /// A reply that is not valid HTTP is the server's, 110, when the request
-    /// went direct. Through a proxy it is 102 and names the proxy first: the
-    /// handler reports a <c>CONNECT</c> answered by something that is not an
-    /// HTTP proxy, such as a TLS port or an SSH banner, exactly as it reports
-    /// a malformed response from the server, and of the two only the proxy is
-    /// a likely cause, because Vault speaks HTTP. A reply that ends before
-    /// it is complete is read the same way through a proxy, because a short
-    /// non-HTTP answer ends that way on some platforms.
+    /// A reply that is not valid HTTP is the server's, 110, once the endpoint
+    /// has been reached, directly or through the proxy's tunnel. Before that,
+    /// through a proxy, it can only be the proxy's: the handler reports a
+    /// <c>CONNECT</c> answered by something that is not an HTTP proxy, such
+    /// as a TLS port or an SSH banner, exactly as it reports a malformed
+    /// response from the endpoint. So it is 102 and names the proxy, and so is
+    /// a reply that ends early at that point, which is how a short non-HTTP
+    /// answer ends on some platforms. <paramref name="beforeEndpoint"/> says
+    /// which side of that line the failure fell.
     /// </remarks>
-    private static CliFailure Transport(HttpRequestError error, string? proxyVariable)
+    private static CliFailure Transport(HttpRequestError error, string? proxyVariable, bool beforeEndpoint)
     {
         bool malformed = error is HttpRequestError.InvalidResponse
             or HttpRequestError.HttpProtocolError
             or HttpRequestError.ConfigurationLimitExceeded;
-        if (malformed && proxyVariable is null)
+        if (malformed && !beforeEndpoint)
         {
             return new CliFailure(
                 CliExitCode.ServerOrProtocol,
@@ -224,7 +242,7 @@ internal static class RestRequest
         string proxy = $"the proxy {proxyVariable} names";
         return new CliFailure(CliExitCode.Transport, (error, proxyVariable) switch
         {
-            _ when malformed || error == HttpRequestError.ResponseEnded =>
+            _ when beforeEndpoint && (malformed || error == HttpRequestError.ResponseEnded) =>
                 $"no complete HTTP response came back through {proxy}; check that it names an HTTP proxy,"
                     + " not a TLS or other port",
             (HttpRequestError.NameResolutionError, null) => "the endpoint's host name could not be resolved",

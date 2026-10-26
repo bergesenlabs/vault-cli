@@ -405,6 +405,26 @@ public sealed class KeyFileTests : IDisposable
     }
 
     /// <summary>
+    /// A FIFO swapped in on the last attempt leaves no next inspection to
+    /// find it, so the refusal is the replaced-file one, with no read.
+    /// </summary>
+    [Fact]
+    public void AFifoSwappedInOnTheLastAttemptIsRefusedAsReplaced()
+    {
+        KeyFileStatus fifo = ScriptedKeyFileSystem.File(9) with { Kind = KeyFileKind.Fifo };
+        ScriptedKeyFileSystem files = new(
+            1000,
+            [ScriptedKeyFileSystem.File(1), ScriptedKeyFileSystem.File(2), ScriptedKeyFileSystem.File(3)],
+            [ScriptedKeyFileSystem.File(2), ScriptedKeyFileSystem.File(3), fifo],
+            Encoding.ASCII.GetBytes(key));
+
+        CliFailure failure = Assert.Throws<CliFailure>(() => KeyFile.Read("/k", CliArguments.KeyFileOption, files));
+
+        Assert.Contains("replaced while it was being opened, 3 times", failure.Message, StringComparison.Ordinal);
+        Assert.Equal((3, 3, 3), (files.PathStatCalls, files.HandleStatCalls, files.Opens));
+    }
+
+    /// <summary>
     /// A non-regular file with the inspected file's own identity, which inode
     /// reuse could produce, is refused by the check on the handle, with no
     /// second inspection.

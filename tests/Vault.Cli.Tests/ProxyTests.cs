@@ -166,9 +166,72 @@ public sealed class ProxyTests
         CliRun run = await Run(certificate, origin, (CliProxy.Variable, proxy.Address));
 
         Assert.Equal(102, run.ExitCode);
-        Assert.Contains("the proxy did not open a tunnel", run.Stderr, StringComparison.Ordinal);
+        Assert.Equal(
+            $"vault: the proxy {CliProxy.Variable} names did not open a tunnel to the endpoint\n",
+            run.Stderr);
         Assert.Single(await proxy.HeadsAsync());
         Assert.Empty(await origin.ConnectionsAsync());
+    }
+
+    /// <summary>
+    /// A proxy that cannot be reached is named as the failure, by its
+    /// variable, and not reported as the endpoint being unreachable: through
+    /// a tunnel the proxy is the only host the CLI connects to.
+    /// </summary>
+    [Fact]
+    public async Task AnUnreachableProxyIsNamedRatherThanTheEndpoint()
+    {
+        using X509Certificate2 certificate = TestCertificates.CreateServerCertificate();
+        await using TlsServer origin = new(certificate, _ => TlsServer.Json("{\"value\":\"must not\"}"));
+        string closed = $"http://127.0.0.1:{QuietListener.ClosedPort()}";
+
+        CliRun run = await Run(certificate, origin, (CliProxy.Variable, closed));
+
+        Assert.Equal($"vault: could not connect to the proxy {CliProxy.Variable} names\n", run.Stderr);
+        Assert.Equal(102, run.ExitCode);
+        Assert.Empty(await origin.ConnectionsAsync());
+    }
+
+    [Fact]
+    public async Task AnUnresolvableProxyIsNamedRatherThanTheEndpoint()
+    {
+        using X509Certificate2 certificate = TestCertificates.CreateServerCertificate();
+        await using TlsServer origin = new(certificate, _ => TlsServer.Json("{\"value\":\"must not\"}"));
+
+        CliRun run = await Run(
+            certificate,
+            origin,
+            (CliProxy.LowerVariable, "http://proxy.vault-cli-509.invalid:3128"));
+
+        Assert.Equal(
+            $"vault: the host name of the proxy {CliProxy.LowerVariable} names could not be resolved\n",
+            run.Stderr);
+        Assert.Equal(102, run.ExitCode);
+    }
+
+    /// <summary>
+    /// The control for the two tests above: an endpoint the bypass list
+    /// sends direct keeps the endpoint's own message, though the proxy named
+    /// is just as unreachable.
+    /// </summary>
+    [Fact]
+    public async Task ABypassedEndpointKeepsTheEndpointsOwnMessage()
+    {
+        int closedOrigin = QuietListener.ClosedPort();
+
+        CliRun run = await CliHarness.RunAsync(
+            CliHarness.Environment(
+                CliHarness.IssuedKey(),
+                (CliEndpoint.Variable, $"https://127.0.0.1:{closedOrigin}"),
+                (CliProxy.Variable, $"http://127.0.0.1:{QuietListener.ClosedPort()}"),
+                (CliProxy.BypassVariable, "127.0.0.1")),
+            CliTransport.CreateHandler,
+            TimeSpan.FromSeconds(15),
+            null,
+            CliHarness.Get());
+
+        Assert.Equal("vault: could not connect to the endpoint\n", run.Stderr);
+        Assert.Equal(102, run.ExitCode);
     }
 
     /// <summary>

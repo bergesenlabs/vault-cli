@@ -70,18 +70,26 @@ internal static class RestRequest
         };
     }
 
+    /// <summary>
+    /// Sends the read and returns the body of its <c>200</c>.
+    /// <paramref name="proxyVariable"/> names the variable of the proxy the
+    /// request goes through, or is <see langword="null"/> when it goes
+    /// direct, so that a failure to reach the proxy is reported as one rather
+    /// than as a failure to reach the endpoint.
+    /// </summary>
     public static async Task<byte[]> SendAsync(
         HttpMessageHandler handler,
         Uri requestUri,
         string token,
         CliInterrupt interrupt,
         TimeSpan timeout,
-        RateLimitBudget budget)
+        RateLimitBudget budget,
+        string? proxyVariable)
     {
         ArgumentNullException.ThrowIfNull(budget);
         for (int attempt = 1; ; attempt++)
         {
-            Attempt answer = await AttemptAsync(handler, requestUri, token, interrupt, timeout);
+            Attempt answer = await AttemptAsync(handler, requestUri, token, interrupt, timeout, proxyVariable);
             if (answer.Body is not null)
             {
                 return answer.Body;
@@ -113,7 +121,8 @@ internal static class RestRequest
         Uri requestUri,
         string token,
         CliInterrupt interrupt,
-        TimeSpan timeout)
+        TimeSpan timeout,
+        string? proxyVariable)
     {
         using CancellationTokenSource deadline = new(timeout);
         using CancellationTokenSource linked = CancellationTokenSource.CreateLinkedTokenSource(
@@ -161,15 +170,15 @@ internal static class RestRequest
         }
         catch (HttpRequestException exception)
         {
-            throw Transport(exception.HttpRequestError);
+            throw Transport(exception.HttpRequestError, proxyVariable);
         }
         catch (HttpIOException exception)
         {
-            throw Transport(exception.HttpRequestError);
+            throw Transport(exception.HttpRequestError, proxyVariable);
         }
         catch (IOException)
         {
-            throw Transport(HttpRequestError.Unknown);
+            throw Transport(HttpRequestError.Unknown, proxyVariable);
         }
     }
 
@@ -183,31 +192,39 @@ internal static class RestRequest
         return new Uri(origin.AbsoluteUri + relative, UriKind.Absolute);
     }
 
-    private static CliFailure Transport(HttpRequestError error)
+    /// <summary>
+    /// The failure a transport error maps to. Through a <c>CONNECT</c>
+    /// tunnel, a connection or name-resolution failure is the proxy's,
+    /// because the proxy resolves and reaches the endpoint itself and reports
+    /// its own failure to as a refused tunnel. So those name the proxy, by
+    /// its variable and never its value, which may carry a password.
+    /// </summary>
+    private static CliFailure Transport(HttpRequestError error, string? proxyVariable)
     {
-        return error switch
+        if (error is HttpRequestError.InvalidResponse
+            or HttpRequestError.HttpProtocolError
+            or HttpRequestError.ConfigurationLimitExceeded)
         {
-            HttpRequestError.InvalidResponse
-                or HttpRequestError.HttpProtocolError
-                or HttpRequestError.ConfigurationLimitExceeded => new CliFailure(
-                    CliExitCode.ServerOrProtocol,
-                    "the server's response was not valid HTTP"),
-            HttpRequestError.NameResolutionError => new CliFailure(
-                CliExitCode.Transport,
-                "the endpoint's host name could not be resolved"),
-            HttpRequestError.SecureConnectionError => new CliFailure(
-                CliExitCode.Transport,
-                "the TLS handshake failed, or the server's certificate is not trusted"),
-            HttpRequestError.ProxyTunnelError => new CliFailure(
-                CliExitCode.Transport,
-                "the proxy did not open a tunnel to the endpoint"),
-            HttpRequestError.ConnectionError => new CliFailure(
-                CliExitCode.Transport,
-                "could not connect to the endpoint"),
-            _ => new CliFailure(
-                CliExitCode.Transport,
-                "the connection to the endpoint failed"),
-        };
+            return new CliFailure(
+                CliExitCode.ServerOrProtocol,
+                "the server's response was not valid HTTP");
+        }
+
+        string proxy = $"the proxy {proxyVariable} names";
+        return new CliFailure(CliExitCode.Transport, (error, proxyVariable) switch
+        {
+            (HttpRequestError.NameResolutionError, null) => "the endpoint's host name could not be resolved",
+            (HttpRequestError.NameResolutionError, _) => $"the host name of {proxy} could not be resolved",
+            (HttpRequestError.SecureConnectionError, null) => "the TLS handshake failed, or the server's certificate is not trusted",
+            (HttpRequestError.SecureConnectionError, _) =>
+                $"the TLS handshake through {proxy} failed, or a certificate is not trusted,"
+                    + " the proxy's own or one presented in the endpoint's place",
+            (HttpRequestError.ProxyTunnelError, _) => $"{proxy} did not open a tunnel to the endpoint",
+            (HttpRequestError.ConnectionError, null) => "could not connect to the endpoint",
+            (HttpRequestError.ConnectionError, _) => $"could not connect to {proxy}",
+            (_, null) => "the connection to the endpoint failed",
+            _ => $"the connection to the endpoint through {proxy} failed",
+        });
     }
 
     private static async Task<CliFailure> RefusalAsync(

@@ -81,7 +81,11 @@ access to the entries the job needs and nothing more.
 trimmed, so a newline from `echo` is fine; a second line, a comment, or
 anything over 1024 bytes is refused. The file is read afresh on every run and
 never written, so a process that rotates it must replace it atomically, by
-writing a new file and renaming it over the old one.
+writing a new file and renaming it over the old one. The bytes read from it are
+cleared once the key has been taken from them. That is hygiene, not a control:
+the key itself, the `Authorization` header built from it, and any copy the HTTP
+stack makes cannot be cleared, so a process that can read `vault`'s memory can
+read the key.
 
 On Linux the CLI refuses the file unless it is a regular file, owned by the
 user `vault` runs as, with no permission for group or other. A symbolic link is

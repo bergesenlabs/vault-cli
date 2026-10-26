@@ -15,10 +15,15 @@ namespace Vault.Cli.Tests;
 /// </summary>
 internal sealed class QuietListener : IDisposable
 {
-    private readonly TcpListener listener = new(IPAddress.Loopback, 0);
+    private readonly TcpListener listener;
 
-    public QuietListener()
+    /// <summary>
+    /// A listener on <paramref name="address"/>, the IPv4 loopback address
+    /// when none is given.
+    /// </summary>
+    public QuietListener(IPAddress? address = null)
     {
+        listener = new TcpListener(address ?? IPAddress.Loopback, 0);
         listener.Start(16);
         Port = ((IPEndPoint)listener.LocalEndpoint).Port;
     }

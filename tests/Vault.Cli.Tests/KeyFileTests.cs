@@ -169,9 +169,13 @@ public sealed class KeyFileTests : IDisposable
     }
 
     /// <summary>
-    /// Opening a FIFO blocks until a writer appears, so the refusal arriving
-    /// inside the timeout is what proves the FIFO was inspected and never
-    /// opened.
+    /// A FIFO with no writer is refused inside the timeout, so nothing on the
+    /// way waited for one. That the refusal comes before any open is
+    /// <see cref="ANonRegularPathIsRefusedBeforeItIsOpened"/>'s to show, and
+    /// that the open would not wait either is
+    /// <see cref="OpeningAFifoDoesNotWaitForAWriter"/>'s. The run starts on another thread because everything up to the
+    /// key-file read is synchronous: on the calling thread a blocked open
+    /// would hang the test before the timeout was ever attached to it.
     /// </summary>
     [LinuxFact]
     public async Task AFifoIsRefusedWithoutBeingOpened()
@@ -183,7 +187,7 @@ public sealed class KeyFileTests : IDisposable
             Assert.Equal(0, mkfifo.ExitCode);
         }
 
-        CliRun run = await RunRefused(Sources([CliArguments.KeyFileOption], file), file)
+        CliRun run = await Task.Run(() => RunRefused(Sources([CliArguments.KeyFileOption], file), file))
             .WaitAsync(TimeSpan.FromSeconds(20));
 
         Assert.Contains("is a FIFO, not a regular file", run.Stderr, StringComparison.Ordinal);
@@ -207,7 +211,7 @@ public sealed class KeyFileTests : IDisposable
         await using System.IO.Pipes.NamedPipeServerStream fourth = Pipe(name);
         string file = $@"\\.\pipe\{name}";
 
-        CliRun run = await RunRefused(Sources([CliArguments.KeyFileOption], file), file)
+        CliRun run = await Task.Run(() => RunRefused(Sources([CliArguments.KeyFileOption], file), file))
             .WaitAsync(TimeSpan.FromSeconds(20));
 
         Assert.Contains("is something other than a file, not a regular file", run.Stderr, StringComparison.Ordinal);
@@ -221,6 +225,32 @@ public sealed class KeyFileTests : IDisposable
                 System.IO.Pipes.PipeTransmissionMode.Byte,
                 System.IO.Pipes.PipeOptions.Asynchronous);
         }
+    }
+
+    /// <summary>
+    /// The open itself does not wait for a FIFO's writer, so a FIFO swapped
+    /// in between the inspection and the open, which no test can time, is
+    /// opened at once and inspected as what it is. Opened through the real
+    /// file system on another thread, inside a timeout it would otherwise
+    /// blow.
+    /// </summary>
+    [LinuxFact]
+    public async Task OpeningAFifoDoesNotWaitForAWriter()
+    {
+        string file = Path.Combine(directory, "fifo");
+        using (Process mkfifo = Process.Start("mkfifo", ["-m", "600", file]))
+        {
+            await mkfifo.WaitForExitAsync();
+            Assert.Equal(0, mkfifo.ExitCode);
+        }
+
+        KeyFileStatus opened = await Task.Run(() =>
+        {
+            using KeyFileHandle handle = KeyFileSystem.Platform.Open(file);
+            return handle.Stat();
+        }).WaitAsync(TimeSpan.FromSeconds(20));
+
+        Assert.Equal(KeyFileKind.Fifo, opened.Kind);
     }
 
     [LinuxFact]

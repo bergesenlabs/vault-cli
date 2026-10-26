@@ -100,12 +100,18 @@ public sealed class TransportTests
         Assert.Contains("traceparent:", head, StringComparison.OrdinalIgnoreCase);
     }
 
+    /// <summary>
+    /// Every plaintext loopback form, the IPv6 address included on a
+    /// listener bound to it, is refused before a connection. There is no
+    /// flag that changes this.
+    /// </summary>
     [Theory]
-    [InlineData("http://127.0.0.1:{0}")]
-    [InlineData("http://localhost:{0}")]
-    public async Task APlaintextEndpointIsRefusedBeforeAnyConnection(string template)
+    [InlineData("http://127.0.0.1:{0}", false)]
+    [InlineData("http://localhost:{0}", false)]
+    [InlineData("http://[::1]:{0}", true)]
+    public async Task APlaintextEndpointIsRefusedBeforeAnyConnection(string template, bool ipv6)
     {
-        using QuietListener listener = new();
+        using QuietListener listener = new(ipv6 ? IPAddress.IPv6Loopback : IPAddress.Loopback);
         string key = CliHarness.IssuedKey();
 
         CliRun run = await CliHarness.RunAsync(

@@ -182,9 +182,9 @@ public sealed class RateLimitTests
         using CliInterrupt interrupt = new();
         string key = CliHarness.IssuedKey();
 
-        byte[] body = await RestRequest.SendAsync(stub, first, key, interrupt, CliTransport.Timeout, budget);
+        byte[] body = await RestRequest.SendAsync(stub, first, key, interrupt, CliTransport.Timeout, budget, null);
         CliFailure failure = await Assert.ThrowsAsync<CliFailure>(
-            () => RestRequest.SendAsync(stub, second, key, interrupt, CliTransport.Timeout, budget));
+            () => RestRequest.SendAsync(stub, second, key, interrupt, CliTransport.Timeout, budget, null));
 
         Assert.Equal(Json.Field("first"), System.Text.Encoding.UTF8.GetString(body));
         Assert.Equal(CliExitCode.RateLimited, failure.Code);
@@ -224,11 +224,12 @@ public sealed class RateLimitTests
 
     /// <summary>
     /// Each attempt has its own deadline, and a 429's wait is not spent from
-    /// it. On the real clock, a one-second wait inside a half-second deadline
-    /// still ends in the value, though the second answer takes 300 ms and
-    /// gives up when its deadline does: had the deadline covered the whole
-    /// request, or been charged with the wait, the second attempt would have
-    /// too little left and exit 102.
+    /// it. On the real clock, a three-second wait inside a two-second
+    /// deadline still ends in the value, though the second answer takes
+    /// 200 ms and gives up when its deadline does: had the deadline covered
+    /// the whole request, or been charged with the wait, the second attempt
+    /// would have nothing left and exit 102. The margins are wide so a busy
+    /// runner's timers cannot decide it.
     /// </summary>
     [Fact]
     public async Task TheWaitIsNotSpentFromTheAttemptDeadline()
@@ -238,17 +239,17 @@ public sealed class RateLimitTests
         {
             if (Interlocked.Increment(ref answered) == 1)
             {
-                return Limited(TimeSpan.FromSeconds(1))();
+                return Limited(TimeSpan.FromSeconds(3))();
             }
 
-            await Task.Delay(TimeSpan.FromMilliseconds(300), cancellationToken);
+            await Task.Delay(TimeSpan.FromMilliseconds(200), cancellationToken);
             return Value("in time")();
         });
 
         CliRun run = await CliHarness.RunAsync(
             CliHarness.Environment(CliHarness.IssuedKey()),
             _ => stub,
-            TimeSpan.FromMilliseconds(500),
+            TimeSpan.FromSeconds(2),
             null,
             null,
             TimeProvider.System,

@@ -99,6 +99,15 @@ internal sealed partial class PosixKeyFileSystem : KeyFileSystem
 
     private const int NotPermitted = 1;
 
+    /// <summary>
+    /// <c>O_RDONLY | O_NOCTTY | O_NONBLOCK | O_CLOEXEC</c>, with the values
+    /// Linux gives them on x64, Arm64, and Arm. <c>O_NONBLOCK</c> is the one
+    /// that matters: a FIFO swapped in after the inspection opens at once
+    /// instead of waiting for a writer, and the inspection of the opened
+    /// handle then refuses it. On a regular file it changes nothing.
+    /// </summary>
+    private const int ReadOnlyNonBlocking = 0x0 | 0x100 | 0x800 | 0x80000;
+
     public override bool ChecksOwnership => true;
 
     public override uint EffectiveUserId => Unsupported(GetEffectiveUserId);
@@ -112,12 +121,13 @@ internal sealed partial class PosixKeyFileSystem : KeyFileSystem
 
     public override KeyFileHandle Open(string path)
     {
-        SafeFileHandle handle = File.OpenHandle(
-            path,
-            FileMode.Open,
-            FileAccess.Read,
-            FileShare.ReadWrite | FileShare.Delete);
-        return new PosixKeyFileHandle(handle);
+        int descriptor = Unsupported(() => OpenPath(path, ReadOnlyNonBlocking));
+        if (descriptor < 0)
+        {
+            throw Error(Marshal.GetLastPInvokeError());
+        }
+
+        return new PosixKeyFileHandle(new SafeFileHandle(descriptor, ownsHandle: true));
     }
 
     private static KeyFileStatus Stat(SafeFileHandle handle)
@@ -137,12 +147,7 @@ internal sealed partial class PosixKeyFileSystem : KeyFileSystem
     {
         if (result != 0)
         {
-            throw Marshal.GetLastPInvokeError() switch
-            {
-                NoSuchFile or NotADirectory => new FileNotFoundException(),
-                PermissionDenied or NotPermitted => new UnauthorizedAccessException(),
-                _ => new IOException(),
-            };
+            throw Error(Marshal.GetLastPInvokeError());
         }
 
         uint mask = MemoryMarshal.Read<uint>(buffer);
@@ -189,6 +194,19 @@ internal sealed partial class PosixKeyFileSystem : KeyFileSystem
 
     [LibraryImport(LibC, EntryPoint = "statx", SetLastError = true, StringMarshalling = StringMarshalling.Utf8)]
     private static partial int StatxHandle(SafeFileHandle directory, string path, int flags, uint mask, ref byte buffer);
+
+    private static Exception Error(int number)
+    {
+        return number switch
+        {
+            NoSuchFile or NotADirectory => new FileNotFoundException(),
+            PermissionDenied or NotPermitted => new UnauthorizedAccessException(),
+            _ => new IOException(),
+        };
+    }
+
+    [LibraryImport(LibC, EntryPoint = "open", SetLastError = true, StringMarshalling = StringMarshalling.Utf8)]
+    private static partial int OpenPath(string path, int flags);
 
     [LibraryImport(LibC, EntryPoint = "geteuid")]
     private static partial uint GetEffectiveUserId();

@@ -40,14 +40,21 @@ internal sealed class CliProxy : IWebProxy
 
     private readonly NoProxyEntry[] bypass;
 
-    private CliProxy(Uri address, ICredentials? credentials, NoProxyEntry[] bypass)
+    private CliProxy(string name, Uri address, ICredentials? credentials, NoProxyEntry[] bypass)
     {
+        Name = name;
         this.address = address;
         Credentials = credentials;
         this.bypass = bypass;
     }
 
     public ICredentials? Credentials { get; set; }
+
+    /// <summary>
+    /// The variable the proxy was read from, which a diagnostic names in
+    /// place of its value.
+    /// </summary>
+    public string Name { get; }
 
     /// <summary>
     /// The proxy the environment names, or <see langword="null"/> for none.
@@ -63,7 +70,7 @@ internal sealed class CliProxy : IWebProxy
 
         (Uri address, ICredentials? credentials) = Parse(value, name);
         (_, string? bypass) = Choose(environment, BypassVariable, LowerBypassVariable);
-        return new CliProxy(address, credentials, NoProxyEntry.ParseList(bypass));
+        return new CliProxy(name, address, credentials, NoProxyEntry.ParseList(bypass));
     }
 
     public Uri GetProxy(Uri destination)

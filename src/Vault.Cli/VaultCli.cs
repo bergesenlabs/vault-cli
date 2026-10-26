@@ -161,7 +161,8 @@ internal static class VaultCli
                 token,
                 invocation.Interrupt,
                 invocation.Timeout,
-                new RateLimitBudget(invocation.Time));
+                new RateLimitBudget(invocation.Time),
+                proxy is not null && !proxy.IsBypassed(requestUri) ? proxy.Name : null);
         }
 
         string value = arguments.Totp

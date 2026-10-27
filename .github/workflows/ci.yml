@@ -24,6 +24,7 @@ permissions:
 env:
   DOTNET_CLI_TELEMETRY_OPTOUT: "1"
   DOTNET_NOLOGO: "1"
+  MINIMUM_LINE_COVERAGE: "0.50"
 
 jobs:
   quality:
@@ -64,3 +65,145 @@ jobs:
           --configuration Release
           --no-build
           --logger "console;verbosity=normal"
+          --collect:"XPlat Code Coverage"
+          --results-directory TestResults
+          --
+          DataCollectionRunSettings.DataCollectors.DataCollector.Configuration.Format=cobertura
+
+      - name: Enforce line coverage
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import glob
+          import os
+          import sys
+          import xml.etree.ElementTree as ET
+
+          minimum = float(os.environ["MINIMUM_LINE_COVERAGE"])
+          reports = sorted(
+              glob.glob("TestResults/**/coverage.cobertura.xml", recursive=True)
+          )
+          if not reports:
+              print("No Cobertura coverage reports were produced.", file=sys.stderr)
+              raise SystemExit(1)
+
+          lines = {}
+
+          for report in reports:
+              root = ET.parse(report).getroot()
+              for source_class in root.findall("./packages/package/classes/class"):
+                  filename = source_class.attrib["filename"].replace("\\", "/")
+                  for line in source_class.findall("./lines/line"):
+                      key = (filename, int(line.attrib["number"]))
+                      lines[key] = max(lines.get(key, 0), int(line.attrib["hits"]))
+
+          valid = len(lines)
+          covered = sum(1 for hits in lines.values() if hits > 0)
+          rate = covered / valid if valid else 0
+          summary = [
+              "### Line coverage",
+              "",
+              "| Scope | Covered | Total | Rate |",
+              "| --- | ---: | ---: | ---: |",
+              f"| Default suite ({len(reports)} reports) | {covered} | {valid} | {rate:.1%} |",
+              "",
+              f"Required floor: {minimum:.0%}.",
+          ]
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as stream:
+              stream.write("\n".join(summary) + "\n")
+
+          if valid == 0 or rate + 1e-9 < minimum:
+              print(
+                  f"Line coverage {rate:.1%} is below the "
+                  f"{minimum:.0%} floor.",
+                  file=sys.stderr,
+              )
+              raise SystemExit(1)
+
+          print(
+              f"Line coverage is {rate:.1%} across {len(reports)} reports."
+          )
+          PY
+
+  codeql:
+    name: CodeQL
+    runs-on: [self-hosted, Linux, X64, vault-cli-lin1]
+    timeout-minutes: 20
+    permissions:
+      actions: read
+      contents: read
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up .NET SDK
+        uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
+        env:
+          DOTNET_INSTALL_DIR: ${{ runner.temp }}/dotnet
+        with:
+          global-json-file: global.json
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@24c54180a607b1449ed407dd24f251e4e9147c8d # v4.38.3
+        with:
+          build-mode: manual
+          languages: csharp
+          queries: security-extended
+
+      - name: Restore locked dependencies
+        run: dotnet restore --locked-mode
+
+      - name: Build for CodeQL
+        run: dotnet build --configuration Release --no-restore
+
+      - name: Analyze
+        uses: github/codeql-action/analyze@24c54180a607b1449ed407dd24f251e4e9147c8d # v4.38.3
+        with:
+          output: codeql-results
+          upload: never
+          upload-database: false
+
+      - name: Enforce clean CodeQL results
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import glob
+          import json
+          import sys
+
+          sarif_files = sorted(glob.glob("codeql-results/*.sarif"))
+          if not sarif_files:
+              print("CodeQL did not produce a SARIF result file.", file=sys.stderr)
+              raise SystemExit(1)
+
+          findings = []
+          for sarif_file in sarif_files:
+              with open(sarif_file, encoding="utf-8") as stream:
+                  sarif = json.load(stream)
+
+              for run in sarif.get("runs", []):
+                  for result in run.get("results", []):
+                      rule_id = result.get("ruleId", "unknown-rule")
+                      message = result.get("message", {}).get("text", "No message")
+                      message = " ".join(message.split())
+
+                      location = ""
+                      locations = result.get("locations", [])
+                      if locations:
+                          physical = locations[0].get("physicalLocation", {})
+                          uri = physical.get("artifactLocation", {}).get("uri", "")
+                          line = physical.get("region", {}).get("startLine")
+                          location = f" ({uri}:{line})" if line else f" ({uri})"
+
+                      findings.append(f"{rule_id}: {message}{location}")
+
+          if findings:
+              print(f"CodeQL reported {len(findings)} finding(s):", file=sys.stderr)
+              for finding in findings:
+                  print(f"- {finding}", file=sys.stderr)
+              raise SystemExit(1)
+
+          print("CodeQL reported no findings.")

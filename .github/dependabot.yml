@@ -1,0 +1,43 @@
+version: 2
+
+updates:
+  # NuGet. The client takes no package, so these are the test project's
+  # pins and the SDK's analyzer pack. Lock files are committed, so an update
+  # must regenerate them; the pull request's restore --locked-mode catches a
+  # lock file left behind.
+  - package-ecosystem: nuget
+    directory: "/"
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 5
+    labels:
+      - dependencies
+    commit-message:
+      prefix: "Update"
+    groups:
+      testing:
+        patterns:
+          - "xunit*"
+          - "Microsoft.NET.Test.Sdk"
+          - "coverlet.*"
+
+  # Actions are pinned by commit SHA, so nothing updates them at all without
+  # this.
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 5
+    labels:
+      - dependencies
+    commit-message:
+      prefix: "Update"
+    groups:
+      # codeql-action/init and codeql-action/analyze arrive as two
+      # dependencies, and either one alone puts the workflow on two versions
+      # of one action.
+      codeql:
+        patterns:
+          - "github/codeql-action*"

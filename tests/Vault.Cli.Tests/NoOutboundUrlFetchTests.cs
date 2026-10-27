@@ -54,6 +54,12 @@ public sealed partial class NoOutboundUrlFetchTests
         "ClientWebSocket",
         "Socket",
         "ProcessStartInfo",
+
+        // Process.Start(string, ...) spawns a child without naming
+        // ProcessStartInfo, so a file that ran curl that way would otherwise
+        // pass. `vault run` will spawn children, and lands in this list on
+        // purpose when it does.
+        "Process",
         "AddHttpClient",
     ];
 
@@ -131,6 +137,8 @@ public sealed partial class NoOutboundUrlFetchTests
         Assert.True(Mentions("var client = new HttpClient();", "HttpClient"));
         Assert.False(Mentions("var category = \"System.Net.Http.HttpClient\";", "HttpClient"));
         Assert.False(Mentions("class MyHttpClientOptions { }", "HttpClient"));
+        Assert.True(Mentions("Process.Start(\"curl\", arguments);", "Process"));
+        Assert.False(Mentions("var info = new ProcessStartInfo();", "Process"));
     }
 
     /// <summary>

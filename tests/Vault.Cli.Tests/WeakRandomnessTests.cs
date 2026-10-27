@@ -59,7 +59,9 @@ public sealed partial class WeakRandomnessTests
         Assert.Single(Offences("a.cs", "var r = new Random(42);"));
         Assert.Single(Offences("a.cs", "int n = Random.Shared.Next();"));
         Assert.Single(Offences("a.cs", "System.Random r = null!;"));
+        Assert.Single(Offences("a.cs", "private readonly Random rng = new();"));
         Assert.Empty(Offences("a.cs", "byte[] b = RandomNumberGenerator.GetBytes(8);"));
+        Assert.Empty(Offences("a.cs", "int n = RandomAccess.Read(handle, buffer, 0);"));
     }
 
     private static IEnumerable<string> Offences(string relative, string text)
@@ -72,7 +74,7 @@ public sealed partial class WeakRandomnessTests
     }
 
     [GeneratedRegex(
-        @"\bnew\s+Random\s*\(|\bSystem\.Random\b|\bRandom\.Shared\b",
+        @"\bnew\s+Random\s*\(|\bRandom\s+@?\w+\s*=\s*new\s*\(|\bSystem\.Random\b|\bRandom\.Shared\b",
         RegexOptions.None,
         matchTimeoutMilliseconds: 5000)]
     private static partial Regex WeakRandomPattern();

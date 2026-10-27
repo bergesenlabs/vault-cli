@@ -24,7 +24,7 @@ permissions:
 env:
   DOTNET_CLI_TELEMETRY_OPTOUT: "1"
   DOTNET_NOLOGO: "1"
-  MINIMUM_LINE_COVERAGE: "0.50"
+  MINIMUM_LINE_COVERAGE: "0.85"
 
 jobs:
   quality:

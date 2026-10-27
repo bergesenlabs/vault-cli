@@ -91,21 +91,4 @@ public sealed class ContractTests
             RepositoryFiles.ReadAllText("Directory.Packages.props"),
             StringComparison.Ordinal);
     }
-
-    /// <summary>
-    /// The analyzer pack is admitted by the license policy for this project
-    /// alone, so a shipped project cannot start resolving it unreviewed.
-    /// </summary>
-    [Fact]
-    public void TheLicensePolicyRestrictsTheAnalyzerPackToTheCli()
-    {
-        using JsonDocument policy = JsonDocument.Parse(RepositoryFiles.ReadAllText("eng/license-policy.json"));
-        JsonElement entry = Assert.Single(
-            policy.RootElement.GetProperty("packages").EnumerateArray(),
-            candidate => candidate.GetProperty("id").GetString() == AnalyzerPack);
-
-        Assert.Equal(
-            ["src/Vault.Cli/"],
-            entry.GetProperty("restrictedTo").EnumerateArray().Select(path => path.GetString()));
-    }
 }

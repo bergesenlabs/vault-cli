@@ -1,8 +1,6 @@
 using System.Net;
 using System.Text;
 
-using Vault.Core.AgentKeys;
-
 namespace Vault.Cli.Tests;
 
 /// <summary>
@@ -31,7 +29,7 @@ internal static class CliHarness
 
     public static string IssuedKey()
     {
-        return AgentTokenGenerator.Generate().Value;
+        return IssuedTokenReference.Generate();
     }
 
     /// <summary>

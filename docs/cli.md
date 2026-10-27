@@ -1,10 +1,10 @@
 # The `vault` command-line client
 
 `vault` reads a secret from Vault into a shell script, a Dockerfile step, or a
-CI job, over the REST v1 contract in [`rest-api-v1.md`](rest-api-v1.md) and
+CI job, over the REST v1 contract in [`rest-api-v1.md`](https://github.com/nicholasbergesen/vault/blob/main/docs/rest-api-v1.md) and
 with an agent key as its only credential. What it is trusted with, how a token
 reaches it, and what its transport will and will not do are decided in
-[ADR 0015](adr/0015-command-line-client-trust-and-distribution.md). This page
+[ADR 0015](https://github.com/nicholasbergesen/vault/blob/main/docs/adr/0015-command-line-client-trust-and-distribution.md). This page
 is how to use it, and it is the published contract for the reference syntax
 and the exit codes.
 

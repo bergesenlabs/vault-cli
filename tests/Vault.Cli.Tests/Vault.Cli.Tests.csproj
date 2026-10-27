@@ -2,8 +2,8 @@
   <!--
     Exercises the command-line client against stub handlers and real loopback
     listeners, plain and TLS, and runs the built CLI as a process. It never
-    hosts Vault.Web. Vault.Core is referenced only so the token-shape test can
-    ask AgentTokenGenerator for real tokens.
+    hosts the Vault server, and references no server code: the token-shape test
+    uses IssuedTokenReference, a copy of the format the server issues.
   -->
   <PropertyGroup>
     <IsPackable>false</IsPackable>
@@ -29,6 +29,5 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\Vault.Cli\Vault.Cli.csproj" />
-    <ProjectReference Include="..\..\src\Vault.Core\Vault.Core.csproj" />
   </ItemGroup>
 </Project>

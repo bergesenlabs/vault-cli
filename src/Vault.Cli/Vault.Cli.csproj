@@ -6,11 +6,10 @@
     Directory.Packages.props. The one entry in its lock file,
     Microsoft.NET.ILLink.Tasks, is not a dependency of the binary. The SDK
     adds it implicitly because IsAotCompatible needs the trim and AOT
-    analyzers, which ship in that pack, and eng/license-policy.json restricts
-    it to this project.
+    analyzers, which ship in that pack.
 
-    IsAotCompatible is set from the first commit because #270 publishes this
-    project with native AOT. With TreatWarningsAsErrors from
+    IsAotCompatible is set from the first commit because the release publishes
+    this project with native AOT. With TreatWarningsAsErrors from
     Directory.Build.props, a reflection-based JsonSerializer call, or anything
     else the trimmer cannot see through, fails the build here rather than at
     packaging time.

@@ -1,5 +1,3 @@
-using Vault.Core.AgentKeys;
-
 namespace Vault.Cli.Tests;
 
 /// <summary>
@@ -300,20 +298,21 @@ public sealed class ConfigurationTests
 
     /// <summary>
     /// The CLI carries the issued shape itself. It accepts every token the
-    /// server's generator issues, and refuses each with one character removed
-    /// or one added, wherever the change falls, so the CLI's check cannot
-    /// drift looser or tighter than the generator without failing here.
+    /// reference copy of the server's generator issues, and refuses each with
+    /// one character removed or one added, wherever the change falls, so the
+    /// CLI's check cannot drift looser or tighter than that format without
+    /// failing here.
     /// </summary>
     [Fact]
     public void TheShapeAcceptsIssuedTokensAndNothingOneCharacterAway()
     {
         for (int attempt = 0; attempt < 32; attempt++)
         {
-            string token = AgentTokenGenerator.Generate().Value;
+            string token = IssuedTokenReference.Generate();
 
             Assert.True(AgentKeyShape.Matches(token), "An issued token was refused.");
             Assert.Equal(AgentKeyShape.Length, token.Length);
-            Assert.True(AgentTokenGenerator.TryGetPrefix(token, out string prefix));
+            Assert.True(IssuedTokenReference.TryGetPrefix(token, out string prefix));
             Assert.Equal(AgentKeyShape.Marker.Length + AgentKeyShape.PrefixCharacters, prefix.Length);
 
             int position = attempt * 2 % token.Length;

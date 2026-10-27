@@ -6,7 +6,7 @@ namespace Vault.Cli.Tests;
 /// </summary>
 internal static class RepositoryFiles
 {
-    private const string SolutionFile = "Vault.slnx";
+    private const string SolutionFile = "Vault.Cli.slnx";
 
     public static string Root { get; } = Locate();
 

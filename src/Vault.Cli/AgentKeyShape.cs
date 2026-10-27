@@ -10,8 +10,9 @@ namespace Vault.Cli;
 /// length up to 160, and that is the point: a truncated or padded key fails
 /// here as a credential failure, before the network, instead of as a 401 that
 /// reads like a revoked key. The CLI carries the shape itself rather than
-/// referencing <c>Vault.Core</c>; a test holds it against tokens
-/// <c>AgentTokenGenerator.Generate()</c> issues, so the two cannot drift.
+/// referencing server code. A test holds it against tokens in the format the
+/// server issues, from a reference copy of the generator that must change
+/// when the server's format does.
 /// </remarks>
 internal static class AgentKeyShape
 {

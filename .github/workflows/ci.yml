@@ -29,7 +29,7 @@ env:
 jobs:
   quality:
     name: restore, audit, format, build, test
-    runs-on: [self-hosted, Linux, X64, vault-cli-lin1]
+    runs-on: [self-hosted, bergesen-big, Linux]
     timeout-minutes: 20
 
     steps:
@@ -127,7 +127,7 @@ jobs:
 
   codeql:
     name: CodeQL
-    runs-on: [self-hosted, Linux, X64, vault-cli-lin1]
+    runs-on: [self-hosted, bergesen-big, Linux]
     timeout-minutes: 20
     permissions:
       actions: read

@@ -45,9 +45,9 @@ change.
 
 ## CI
 
-Pull requests run on the self-hosted `vault-cli-lin1` runner in WSL on the
-development machine, because the account's hosted Actions minutes ran out on
-2026-10-11. Start it with the `runners` skill before pushing.
+Pull requests run on the bergesenlabs org runner `linux-1` (WSL on
+bergesen-big, `runs-on: [self-hosted, bergesen-big, Linux]`), which starts with
+that machine.
 
 ## Writing
 

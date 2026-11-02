@@ -1,7 +1,7 @@
 # vault-cli
 
 `vault`, the first-party command-line client for
-[Vault](https://github.com/nicholasbergesen/vault). It calls Vault's REST v1
+[Vault](https://github.com/bergesenlabs/vault). It calls Vault's REST v1
 API with an agent key: fetch one secret to stdout, run a child process with
 secrets in its environment, and list and search what a key can see. It holds
 no server code and takes no package.
@@ -11,7 +11,7 @@ transport rules, and the exit-code table scripts branch on.
 
 ## Where it came from
 
-The CLI was built inside `nicholasbergesen/vault` as epic #215 there and moved
+The CLI was built inside `bergesenlabs/vault` as epic #215 there and moved
 to its own repository on 2026-10-27, with its history. Issue numbers in that
 history and in code comments refer to the Vault repository, where the work was
 tracked until the move. Two things stayed behind on purpose:

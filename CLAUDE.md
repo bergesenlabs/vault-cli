@@ -5,7 +5,7 @@ the CI runner, and the writing rule.
 
 - The CLI is a client of Vault's REST v1 contract. It must never reference
   Vault server code or take a NuGet package; `ContractTests` enforces both.
-- ADR 0015 in `nicholasbergesen/vault` (`docs/adr/`) is the decision this
+- ADR 0015 in `bergesenlabs/vault` (`docs/adr/`) is the decision this
   client is built to. A change to its transport, credential, or exit-code
   rules is a change to that decision, so record it there as a dated note.
 - The exit-code table in `docs/cli.md` is a published interface. Never reuse

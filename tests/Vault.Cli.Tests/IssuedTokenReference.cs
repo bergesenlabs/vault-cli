@@ -4,7 +4,7 @@ namespace Vault.Cli.Tests;
 
 /// <summary>
 /// The agent key format the Vault server issues, copied from
-/// <c>Vault.Core.AgentKeys.AgentTokenGenerator</c> in nicholasbergesen/vault
+/// <c>Vault.Core.AgentKeys.AgentTokenGenerator</c> in bergesenlabs/vault
 /// when the CLI moved to this repository.
 /// </summary>
 /// <remarks>

@@ -10,7 +10,7 @@ namespace Vault.Cli.Tests;
 /// deliberately.
 /// </summary>
 /// <remarks>
-/// Ported from <c>NoOutboundUrlFetchTests</c> in nicholasbergesen/vault, which
+/// Ported from <c>NoOutboundUrlFetchTests</c> in bergesenlabs/vault, which
 /// held these same three files while the client lived there.
 /// </remarks>
 public sealed partial class NoOutboundUrlFetchTests

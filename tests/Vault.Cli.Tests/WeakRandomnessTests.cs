@@ -7,7 +7,7 @@ namespace Vault.Cli.Tests;
 /// </summary>
 /// <remarks>
 /// Ported from <c>AsvsReviewTests.NoProductionSourceDrawsRandomnessFromAWeakGenerator</c>
-/// in nicholasbergesen/vault (ASVS 11.4.1), which covered the client while it
+/// in bergesenlabs/vault (ASVS 11.4.1), which covered the client while it
 /// lived there. <c>System.Random</c> is not a CSPRNG, and its output looks
 /// exactly like a strong generator's until someone predicts it, so no runtime
 /// test can observe the difference; a scan can.

@@ -4,7 +4,7 @@ namespace Vault.Cli.Tests;
 /// No em dash and no en dash in anything this repository writes.
 /// </summary>
 /// <remarks>
-/// Ported from <c>WritingStyleTests</c> in nicholasbergesen/vault, which
+/// Ported from <c>WritingStyleTests</c> in bergesenlabs/vault, which
 /// covered the client's source and <c>docs/cli.md</c> while it lived there.
 /// The rule is in <c>README.md</c> under Writing: rewrite the sentence rather
 /// than swapping in a hyphen, and write a range as 12 to 128. Both characters

@@ -1,7 +1,7 @@
 <Project>
   <!--
     The CLI itself takes no package (ContractTests holds it to that). These
-    pins serve the test project alone, at the versions nicholasbergesen/vault
+    pins serve the test project alone, at the versions bergesenlabs/vault
     reviewed when the CLI lived there.
   -->
   <PropertyGroup>

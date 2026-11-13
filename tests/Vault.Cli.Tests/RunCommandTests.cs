@@ -336,6 +336,64 @@ public sealed class RunCommandTests
         Assert.Equal(arguments, run.Child!.Arguments);
     }
 
+    /// <summary>
+    /// A file the lookup accepts but the operating system will not start, a
+    /// script without a <c>#!</c> line on Linux or a text file named
+    /// <c>.exe</c> on Windows, is found only at the start, after the value
+    /// was read: it exits 114, and no child runs.
+    /// </summary>
+    [Fact]
+    public async Task AFileTheSystemWillNotStartExits114AtTheStart()
+    {
+        using RunHarness harness = new();
+        string tool = Path.Combine(harness.Folder, OperatingSystem.IsWindows() ? "tool.exe" : "tool");
+        await File.WriteAllTextAsync(tool, "exit 0\n");
+        if (!OperatingSystem.IsWindows())
+        {
+            File.SetUnixFileMode(tool, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
+
+        StubHandler stub = RunHarness.Serving();
+
+        RunOutcome run = await harness.RunAsync(stub, Secret, [tool]);
+
+        Assert.Equal(114, run.ExitCode);
+        Assert.StartsWith("vault: the command could not be started (error ", run.Stderr, StringComparison.Ordinal);
+        Assert.Single(stub.Requests);
+        Assert.Null(run.Child);
+    }
+
+    /// <summary>
+    /// A reference <c>vault run</c> cannot use is refused with 100 before any
+    /// request, and named by its position, never by what was typed.
+    /// </summary>
+    [Theory]
+    [InlineData("")]
+    [InlineData("a//b")]
+    [InlineData("a%zz/b")]
+    [InlineData("only-one-part")]
+    [InlineData("long")]
+    public async Task AnUnusableReferenceExits100WithNoRequest(string reference)
+    {
+        using RunHarness harness = new();
+        StubHandler stub = RunHarness.Serving();
+        if (reference == "long")
+        {
+            reference = $"Personal/{new string('t', 201)}/Password";
+        }
+
+        RunOutcome run = await harness.RunAsync(stub, ["--secret", "PW=" + reference], RunHarness.Child());
+
+        Assert.Equal(100, run.ExitCode);
+        Assert.Empty(stub.Requests);
+        Assert.Null(run.Child);
+        Assert.StartsWith("vault: --secret 1: ", run.Stderr, StringComparison.Ordinal);
+        if (reference.Length > 2)
+        {
+            Assert.DoesNotContain(reference, run.Stderr, StringComparison.Ordinal);
+        }
+    }
+
     [Fact]
     public async Task ACommandThatDoesNotExistExits114WithNoRequest()
     {

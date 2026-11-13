@@ -623,8 +623,9 @@ path into a Windows path, so `cmd /c` arrives as `cmd C:/`; there write
 A shell with nothing to run is refused with 113, because it would read
 commands from a terminal or stdin and hold the values for every one of them
 and for its history. The decision is made on the file found, and on that file
-with its links resolved, so neither a link with another name nor a path
-through `..` gets around it. These are shells: `sh`, `bash`, `rbash`, `dash`,
+with its links resolved, so neither a symbolic link with another name nor a path
+through `..` gets around it; a hard link or a renamed copy does, because
+nothing about it names a shell. These are shells: `sh`, `bash`, `rbash`, `dash`,
 `zsh`, `ksh`, `ksh93`, `mksh`, `lksh`, `oksh`, `pdksh`, `yash`, `posh`, `ash`,
 `hush`, `csh`, `tcsh`, BusyBox run as one of them, `fish`, `nu`, `xonsh`,
 `elvish`, `pwsh`, `powershell`, and on Windows `cmd`. On Windows a name is
@@ -650,10 +651,13 @@ starts, each stops the run with 115 and no child. Once it has started, the
 CLI waits for the child and does not exit before it. On Linux and macOS
 `SIGTERM` is forwarded to the child, and so are `SIGINT`, `SIGQUIT`, and
 `SIGHUP`, except when the CLI is in the foreground process group of its
-terminal: there a Ctrl+C, a Ctrl+Backslash, or the terminal's hangup has
+terminal: there a Ctrl+C or a Ctrl+Backslash typed at the terminal has
 already reached the child, and a second copy would interrupt the child's own
-handling of the first. A signal the CLI was started with ignored, as `nohup`
-ignores `SIGHUP`, stays ignored on Linux, for the CLI and the child alike. On Windows the console sends Ctrl+C and
+handling of the first. A real hangup is not held back: by the time the CLI
+handles it the terminal is already gone, so it forwards it, and a child in the
+terminal's foreground group can receive it twice. A signal the CLI was started
+with ignored, as `nohup` ignores `SIGHUP`, stays ignored on Linux, for the CLI
+and the child alike. On Windows the console sends Ctrl+C and
 Ctrl+Break to every process attached to it, the child included, so the CLI
 only stays until the child exits. A closing console window, a log-off, or a
 shutdown is the exception: Windows ends the CLI as soon as it has been told,

@@ -65,10 +65,11 @@ internal abstract class ChildProcess : IDisposable
 /// <para>
 /// Forwarding: on POSIX, <c>SIGTERM</c> is always sent on, and so are
 /// <c>SIGINT</c>, <c>SIGQUIT</c>, and <c>SIGHUP</c> unless the CLI is in the
-/// foreground process group of its controlling terminal. There, a Ctrl+C, a
-/// Ctrl+Backslash, or the terminal's hangup has already reached the child,
-/// which shares that group, and a second copy would land in the child's own
-/// handler for the first. On Windows the console delivers Ctrl+C and
+/// foreground process group of its controlling terminal. There, a Ctrl+C or a
+/// Ctrl+Backslash typed at the terminal has already reached the child, which
+/// shares that group, and a second copy would land in the child's own handler
+/// for the first. A real hangup takes the terminal away before the CLI
+/// handles it, so it is forwarded, and the child can receive it twice. On Windows the console delivers Ctrl+C and
 /// Ctrl+Break to every process attached to it, the child included, so
 /// nothing is sent on; the CLI only keeps itself alive until the child exits.
 /// A closing console, a log-off, or a shutdown ends the CLI as soon as its

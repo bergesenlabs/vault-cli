@@ -61,7 +61,14 @@ internal static class ChildRun
                     $"{CliArguments.SecretOption} {secret.Position}: {error ?? "the reference could not be read"}");
             }
 
-            VaultCli.RequireSearchableTitle(reference!);
+            try
+            {
+                VaultCli.RequireSearchableTitle(reference!);
+            }
+            catch (CliFailure failure)
+            {
+                throw new CliFailure(failure.Code, $"{CliArguments.SecretOption} {secret.Position}: {failure.Message}");
+            }
             references.Add(reference!);
         }
 

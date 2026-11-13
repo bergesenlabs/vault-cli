@@ -71,7 +71,7 @@ public sealed class ContractTests
             "[vivere-cli](https://github.com/bergesenlabs/vivere-cli)",
             "`vivere run -- vault run --secret NAME=<reference> -- ./job.sh`",
             "vivere uploads the job's output tail, so a job that prints a secret sends that secret to the monitor.",
-            "`vivere run -- timeout --signal=TERM 30m vault run --secret NAME=<reference> -- ./job.sh`",
+            "`vivere run -- timeout --foreground --signal=TERM 30m vault run --secret NAME=<reference> -- ./job.sh`",
             "https://github.com/bergesenlabs/vivere-cli/blob/f3327f5f9a10/cli/run.go",
         })
         {

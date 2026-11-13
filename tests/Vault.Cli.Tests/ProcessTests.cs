@@ -277,8 +277,16 @@ public sealed class ProcessTests
     [LinuxTheory]
     [InlineData("TERM", "SIGTERM")]
     [InlineData("INT", "SIGINT")]
+    [InlineData("HUP", "SIGHUP")]
     public async Task ASignalToTheCliReachesTheChild(string signal, string recorded)
     {
+        if (signal == "INT" && InTerminalForeground())
+        {
+            // Run from an interactive terminal, SIGINT is the terminal's to
+            // deliver and is not forwarded; CI has no terminal.
+            return;
+        }
+
         await using TrustedOrigin origin = await TrustedOrigin.StartAsync("signal-value");
         using RunHarness files = new();
         Dictionary<string, string> environment = new(origin.Environment, StringComparer.Ordinal)
@@ -307,9 +315,110 @@ public sealed class ProcessTests
 
         Assert.True(run.ExitCode == 7, run.Stderr);
         Assert.Empty(run.Stderr);
-        ChildReport child = ChildReport.Read(files.ReportPath)!;
-        Assert.Contains("signal " + recorded, child.Events);
-        Assert.DoesNotContain("timeout", child.Events);
+        Assert.Equal(["ready", "signal " + recorded], ChildReport.Read(files.ReportPath)!.Events);
+    }
+
+    /// <summary>
+    /// Under a terminal, a Ctrl+C typed there reaches every process in the
+    /// foreground group, the child included, so the CLI does not send a
+    /// second copy: the child records exactly one <c>SIGINT</c>, and the CLI
+    /// exits with its status. <c>script</c> gives the run a terminal of its
+    /// own, with the CLI as its session leader, and the Ctrl+C is typed into it.
+    /// </summary>
+    [LinuxFact]
+    public async Task ACtrlCAtATerminalReachesTheChildOnce()
+    {
+        await using TrustedOrigin origin = await TrustedOrigin.StartAsync("terminal-value");
+        using RunHarness files = new();
+        string[] child = RunHarness.Child();
+        string command = string.Join(' ', new[]
+        {
+            RunHarness.DotnetHost(), Path.Combine(AppContext.BaseDirectory, "vault.dll"), "run", "--secret",
+            $"DB_PASSWORD={CliHarness.EntryId:D}/Password", "--",
+        }.Concat(child).Select(Quote));
+        ProcessStartInfo start = new("script")
+        {
+            RedirectStandardInput = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+        };
+        foreach (string argument in new[] { "-q", "-e", "-c", "exec " + command, "/dev/null" })
+        {
+            start.ArgumentList.Add(argument);
+        }
+
+        foreach ((string name, string value) in origin.Environment)
+        {
+            start.Environment[name] = value;
+        }
+
+        start.Environment.Remove(CliCredential.KeyFileVariable);
+        start.Environment.Remove(CliCredential.KeyCredentialVariable);
+        start.Environment[TestChild.ReportVariable] = files.ReportPath;
+        start.Environment[TestChild.WaitVariable] = "1";
+        start.Environment[TestChild.ExitVariable] = "7";
+
+        using Process script = Process.Start(start)!;
+        Task<string> stdout = script.StandardOutput.ReadToEndAsync();
+        Task<string> stderr = script.StandardError.ReadToEndAsync();
+        Stopwatch waited = Stopwatch.StartNew();
+        while (ChildReport.Read(files.ReportPath)?.Events.Contains("ready") != true
+            && waited.Elapsed < TimeSpan.FromSeconds(30))
+        {
+            await Task.Delay(50);
+        }
+
+        await script.StandardInput.WriteAsync('\u0003');
+        await script.StandardInput.FlushAsync();
+        try
+        {
+            await script.WaitForExitAsync().WaitAsync(ProcessLimit);
+        }
+        finally
+        {
+            if (!script.HasExited)
+            {
+                script.Kill(entireProcessTree: true);
+            }
+        }
+
+        string output = await stdout;
+        Assert.True(
+            ChildReport.Read(files.ReportPath)!.Events.SequenceEqual(["ready", "signal SIGINT"]),
+            $"events: {string.Join(", ", ChildReport.Read(files.ReportPath)!.Events)}; output: {output}; {await stderr}");
+        Assert.Equal(7, script.ExitCode);
+    }
+
+    /// <summary>
+    /// Whether this process is in the foreground of a controlling terminal,
+    /// where the CLI it starts would not forward <c>SIGINT</c>.
+    /// </summary>
+    internal static bool InTerminalForeground()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return false;
+        }
+
+        try
+        {
+            using FileStream terminal = File.Open("/dev/tty", FileMode.Open, FileAccess.Read);
+            return true;
+        }
+        catch (IOException)
+        {
+            return false;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
+    private static string Quote(string argument)
+    {
+        return "'" + argument.Replace("'", "'\\''", StringComparison.Ordinal) + "'";
     }
 
     private static Dictionary<string, string> Environment(string key, string url)

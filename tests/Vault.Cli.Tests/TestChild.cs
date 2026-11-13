@@ -17,8 +17,9 @@ namespace Vault.Cli.Tests;
 /// value can break the format: <c>pid</c>, each <c>arg</c>, each <c>env</c>
 /// variable as .NET reads it, and on Linux each <c>proc</c> variable as
 /// <c>/proc/self/environ</c> holds it. With <see cref="WaitVariable"/> set it
-/// then writes <c>ready</c> and waits for <c>SIGTERM</c> or <c>SIGINT</c>,
-/// recording which arrived. With <see cref="KillVariable"/> set it kills
+/// then writes <c>ready</c> and waits for <c>SIGTERM</c>, <c>SIGINT</c>, or <c>SIGHUP</c>,
+/// recording every one that arrives, for a second more after the first, so
+/// a signal delivered twice shows twice. With <see cref="KillVariable"/> set it kills
 /// itself, which on Linux is <c>SIGKILL</c>.
 /// </remarks>
 internal static class TestChild
@@ -79,12 +80,15 @@ internal static class TestChild
             using ManualResetEventSlim signalled = new();
             using PosixSignalRegistration term = Record(PosixSignal.SIGTERM, "SIGTERM", report, signalled);
             using PosixSignalRegistration interrupt = Record(PosixSignal.SIGINT, "SIGINT", report, signalled);
+            using PosixSignalRegistration hangup = Record(PosixSignal.SIGHUP, "SIGHUP", report, signalled);
             File.AppendAllText(report, "ready\n");
             if (!signalled.Wait(WaitLimit))
             {
                 File.AppendAllText(report, "timeout\n");
                 return 98;
             }
+
+            Thread.Sleep(TimeSpan.FromSeconds(1));
         }
 
         return status;

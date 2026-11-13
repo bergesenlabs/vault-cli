@@ -196,10 +196,8 @@ public sealed class RunRulesTests
     [InlineData("sh", "-c 'exit 0' -s", false)]
     [InlineData("zsh", "", true)]
     [InlineData("dash", "-i script.sh", true)]
-    [InlineData("fish", "--interactive -c true", true)]
-    [InlineData("fish", "--command true", false)]
-    [InlineData("fish", "--command=true", false)]
-    [InlineData("nu", "--commands ls", false)]
+    [InlineData("bash", "-C script.sh", false)]
+    [InlineData("bash", "--interactive", true)]
     [InlineData("csh", "-c true", false)]
     [InlineData("tcsh", "", true)]
     [InlineData("pwsh", "", true)]
@@ -210,6 +208,41 @@ public sealed class RunRulesTests
         string? refusal = InteractiveShell.Refusal(name, name, Split(arguments), windows: false);
 
         Assert.Equal(refused ? name : null, refusal);
+    }
+
+    /// <summary>
+    /// fish, nu, xonsh, and elvish have option grammars of their own, several
+    /// options taking a value and then staying, so only <c>-c</c> (or
+    /// <c>--command</c>, <c>--commands</c>) with a command, or a script, runs.
+    /// </summary>
+    [Theory]
+    [InlineData("fish", "", true)]
+    [InlineData("fish", "-c true", false)]
+    [InlineData("fish", "-c", true)]
+    [InlineData("fish", "--command true", false)]
+    [InlineData("fish", "--command=true", false)]
+    [InlineData("fish", "script.fish", false)]
+    [InlineData("fish", "-C setup", true)]
+    [InlineData("fish", "-C setup script.fish", true)]
+    [InlineData("fish", "--init-command setup", true)]
+    [InlineData("fish", "--interactive -c true", true)]
+    [InlineData("fish", "--no-config -c true", true)]
+    [InlineData("nu", "-c ls", false)]
+    [InlineData("nu", "--commands ls", false)]
+    [InlineData("nu", "--commands=ls", false)]
+    [InlineData("nu", "-e ls", true)]
+    [InlineData("nu", "--execute ls", true)]
+    [InlineData("nu", "script.nu", false)]
+    [InlineData("elvish", "-rc x", true)]
+    [InlineData("elvish", "--rc x", true)]
+    [InlineData("elvish", "-c echo", false)]
+    [InlineData("xonsh", "--rc x", true)]
+    [InlineData("xonsh", "-D A=1", true)]
+    [InlineData("xonsh", "--shell-type readline", true)]
+    [InlineData("xonsh", "script.xsh", false)]
+    public void TheShellRuleForShellsWithTheirOwnGrammar(string name, string arguments, bool refused)
+    {
+        Assert.Equal(refused ? name : null, InteractiveShell.Refusal(name, name, Split(arguments), windows: false));
     }
 
     /// <summary>

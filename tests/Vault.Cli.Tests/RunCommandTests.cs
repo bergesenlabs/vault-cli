@@ -223,6 +223,29 @@ public sealed class RunCommandTests
             run.Stderr);
     }
 
+    /// <summary>
+    /// A value holding a NUL cannot be one environment variable: on Windows
+    /// the rest would become variables of its own. It is refused as a
+    /// response the CLI cannot use, and no child starts.
+    /// </summary>
+    [Fact]
+    public async Task AValueHoldingANulStartsNoChild()
+    {
+        using RunHarness harness = new();
+
+        RunOutcome run = await harness.RunAsync(
+            RunHarness.Serving("abc\u0000PYTHONPATH=injected"),
+            Secret,
+            RunHarness.Child(),
+            secrets: ["PYTHONPATH=injected"]);
+
+        Assert.Equal(110, run.ExitCode);
+        Assert.Equal(
+            "vault: a value holds a NUL character, which no environment variable can carry, so no child was started\n",
+            run.Stderr);
+        Assert.Null(run.Child);
+    }
+
     [Fact]
     public async Task AChildStatusAboveTheRangePassesThrough()
     {
@@ -468,6 +491,59 @@ public sealed class RunCommandTests
         Assert.Equal(Path.GetFullPath(child[0]), Path.GetFullPath(launcher.Path!));
         Assert.Equal(child.Skip(1), launcher.Arguments!);
         Assert.Equal(RunHarness.Value, launcher.Environment!["DB_PASSWORD"]);
+    }
+
+    /// <summary>
+    /// The launcher's own forwarding, on a real child. On Linux a test host
+    /// has no controlling terminal, so <c>SIGTERM</c> and <c>SIGINT</c> are
+    /// both sent on and the child records each. On Windows nothing is sent,
+    /// because the console delivers Ctrl+C itself, so the child is still
+    /// waiting until it is killed. A signal the launcher does not forward,
+    /// and one after the child exited, do nothing.
+    /// </summary>
+    [Theory]
+    [InlineData(PosixSignal.SIGTERM, "signal SIGTERM")]
+    [InlineData(PosixSignal.SIGINT, "signal SIGINT")]
+    public async Task TheLauncherForwardsASignalOnPosixOnly(PosixSignal signal, string recorded)
+    {
+        if (signal == PosixSignal.SIGINT && ProcessTests.InTerminalForeground())
+        {
+            // Run from an interactive terminal, SIGINT is the terminal's to
+            // deliver and is not forwarded; CI has no terminal.
+            return;
+        }
+
+        using RunHarness harness = new();
+        Dictionary<string, string> environment = harness.ParentEnvironment(
+            Variables((TestChild.WaitVariable, "1"), (TestChild.ExitVariable, "4")));
+        string[] command = RunHarness.Child();
+
+        using ChildProcess child = ChildLauncher.Platform.Start(command[0], command[1..], environment);
+        Stopwatch waited = Stopwatch.StartNew();
+        while (ChildReport.Read(harness.ReportPath)?.Events.Contains("ready") != true
+            && waited.Elapsed < TimeSpan.FromSeconds(30))
+        {
+            await Task.Delay(50);
+        }
+
+        if (!OperatingSystem.IsWindows())
+        {
+            child.Forward(PosixSignal.SIGWINCH);
+        }
+
+        child.Forward(signal);
+        if (OperatingSystem.IsWindows())
+        {
+            await Task.Delay(500);
+            child.TerminateAndWait();
+            Assert.DoesNotContain(recorded, ChildReport.Read(harness.ReportPath)!.Events);
+            return;
+        }
+
+        Assert.Equal(4, await child.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(30)));
+        Assert.Equal(["ready", recorded], ChildReport.Read(harness.ReportPath)!.Events);
+        child.Forward(signal);
+        child.TerminateAndWait();
     }
 
     private static Dictionary<string, string> Snapshot()

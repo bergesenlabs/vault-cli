@@ -108,7 +108,7 @@ internal static class ChildRun
                 byte[] body = await session.GetAsync(RestRequest.FieldUri(session.Origin, entryId, reference.Field!));
                 try
                 {
-                    values.Add(RestBodies.FieldValue(body));
+                    values.Add(EnvironmentValue(RestBodies.FieldValue(body)));
                 }
                 finally
                 {
@@ -118,14 +118,17 @@ internal static class ChildRun
 
             ChildEnvironment.Place(plan.Environment, plan.Secrets, values);
             ChildLauncher launcher = invocation.Launcher ?? ChildLauncher.Platform;
-            child = invocation.Interrupt.StartChild(
-                () => launcher.Start(plan.Command.Path, plan.Arguments, plan.Environment));
-        }
-        catch (Win32Exception exception)
-        {
-            throw new CliFailure(
-                CliExitCode.ChildNotStarted,
-                $"the command could not be started (error {exception.NativeErrorCode.ToString(CultureInfo.InvariantCulture)})");
+            try
+            {
+                child = invocation.Interrupt.StartChild(
+                    () => launcher.Start(plan.Command.Path, plan.Arguments, plan.Environment));
+            }
+            catch (Win32Exception exception)
+            {
+                throw new CliFailure(
+                    CliExitCode.ChildNotStarted,
+                    $"the command could not be started (error {exception.NativeErrorCode.ToString(CultureInfo.InvariantCulture)})");
+            }
         }
         finally
         {
@@ -170,6 +173,23 @@ internal static class ChildRun
             Report(invocation.Stderr, FoldMessage(status, windows));
             return ReservedLast;
         }
+    }
+
+    /// <summary>
+    /// A value an environment variable can carry. A NUL ends a variable in
+    /// the block the operating system is handed: on Windows the rest would be
+    /// read as variables of its own, past the collision check, and on POSIX
+    /// the value would be cut short. Vault does not store one in a text field,
+    /// so a value that holds one is a response the CLI cannot use (110), and
+    /// no child starts.
+    /// </summary>
+    private static string EnvironmentValue(string value)
+    {
+        return value.Contains('\0', StringComparison.Ordinal)
+            ? throw new CliFailure(
+                CliExitCode.ServerOrProtocol,
+                "a value holds a NUL character, which no environment variable can carry, so no child was started")
+            : value;
     }
 
     /// <summary>

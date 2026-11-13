@@ -600,12 +600,18 @@ finds `python.exe`. On Windows the working directory is not searched unless
 the real one, and only an `.exe` or `.com` file is started. A `.bat` or `.cmd`
 file is refused with 114, because Windows runs it through `cmd.exe`, which
 reads its arguments by quoting rules of its own, so an argument could become
-another command; write `cmd /c deploy.cmd ...` where that is meant. A command
+another command; write `cmd /c deploy.cmd ...` where that is meant (`cmd //c`
+in Git Bash). A command
 that is not found or not executable exits 114 with no child.
 
 Arguments reach the child exactly. On Windows each is quoted by the C
 runtime's rules, which Python's `sys.argv` and `CommandLineToArgvW` follow, so
 the child reads back what was given, spaces, quotes, and backslashes included.
+Two shells change arguments before `vault` receives them, as they do for any
+program they start. Windows PowerShell 5.1 drops an empty argument and strips
+the quotes inside one. Git Bash rewrites an argument that looks like a POSIX
+path into a Windows path, so `cmd /c` arrives as `cmd C:/`; there write
+`cmd //c`, or set `MSYS_NO_PATHCONV=1`.
 
 ### Interactive shells
 
@@ -615,14 +621,15 @@ and for its history. The decision is made on the file found, and on that file
 with its links resolved, so neither a link with another name nor a path
 through `..` gets around it. These are shells: `sh`, `bash`, `rbash`, `dash`,
 `zsh`, `ksh`, `ksh93`, `mksh`, `lksh`, `oksh`, `pdksh`, `yash`, `posh`, `ash`,
-`hush`, `fish`, `csh`, `tcsh`, `nu`, `xonsh`, `elvish`, BusyBox run as one of
-them, `pwsh`, `powershell`, and on Windows `cmd`. On Windows a name is
+`hush`, `csh`, `tcsh`, BusyBox run as one of them, `fish`, `nu`, `xonsh`,
+`elvish`, `pwsh`, `powershell`, and on Windows `cmd`. On Windows a name is
 compared without case and without its `.exe`, so Git Bash's `bash.exe` and
 `sh.exe` are shells too.
 
 | Shell | Refused | Runs |
 | --- | --- | --- |
 | POSIX shells | no operand, `-i`, `-s` | `-c '<command>'`, a script path |
+| `fish`, `nu`, `xonsh`, `elvish` | anything else, since several of their options take a value and then stay | `-c <command>` (`--command`, `--commands`) first, or a script path first |
 | `cmd` | no `/c` or `/r`, or `/k` before it | `/c <command>` |
 | `pwsh`, `powershell` | no command or file, `-NoExit`, `-Interactive`, `-Command -`, `-File -` | `-Command <command>`, `-File <script>`, `-EncodedCommand <text>`, a script path |
 
@@ -632,14 +639,21 @@ beside each command it applies to.
 
 ### Signals and Ctrl+C
 
-Before the child starts, Ctrl+C or `SIGTERM` stops the run with 115 and no
-child. Once it has started, the CLI never exits before the child does. On
-Linux and macOS `SIGTERM` is forwarded to the child, and so is `SIGINT`,
-except when the CLI is in the foreground process group of its terminal: there
-a Ctrl+C typed at the terminal has already reached the child, and a second
-copy would interrupt the child's own handling of the first. On Windows the
-console sends Ctrl+C and Ctrl+Break to every process attached to it, the child
-included, so the CLI only stays until the child exits. A kill the CLI cannot
+Before the child starts, Ctrl+C, Ctrl+Break, `SIGTERM`, `SIGQUIT`, or
+`SIGHUP` stops the run with 115 and no child. Once it has started, the CLI
+never exits before the child does. On Linux and macOS `SIGTERM` and `SIGHUP`
+are forwarded to the child, and so are `SIGINT` and `SIGQUIT`, except when the
+CLI is in the foreground process group of its terminal: there a Ctrl+C or a
+Ctrl+Backslash typed at the terminal has already reached the child, and a
+second copy would interrupt the child's own handling of the first. On Windows
+the console sends Ctrl+C, Ctrl+Break, and a closing window to every process
+attached to it, the child included, so the CLI only stays until the child
+exits; for a closing window Windows allows a few seconds.
+
+A signal sent to the CLI's whole process group, as systemd does by default
+and as GNU `timeout` does unless given `--foreground`, reaches the child
+directly and again through the CLI, because the child shares the group. Send
+it to the CLI alone where the child must see it once. A kill the CLI cannot
 catch, `SIGKILL` or the Windows `TerminateProcess`, ends the CLI and leaves
 the child running.
 
@@ -649,8 +663,8 @@ The child's status passes through unchanged unless it lies from 100 to 125,
 the CLI's reserved range, in which case the CLI exits 125 and writes the
 child's actual status to stderr in one line. So 0 to 99 and 126 and above are
 the child's own, 100 to 115 mean the CLI failed and started nothing, 117 means
-the CLI failed after starting the child, which it killed and waited for, and
-125 means stderr says what the child returned. A child killed by a signal on
+the CLI failed unexpectedly and, if it had started the child, killed it and
+waited for it, and 125 means stderr says what the child returned. A child killed by a signal on
 Linux and macOS is reported as 128 plus the signal number, as a shell reports
 it, so `SIGKILL` is 137.
 
@@ -716,8 +730,10 @@ checked against its README and [`cli/run.go` at commit
   (Go's `exec.CommandContext` default; vivere does not set `Cancel` in
   `cli/run.go`), so `vault run` cannot forward it and the job keeps running.
   Put the timeout inside instead, as in
-  `vivere run -- timeout --signal=TERM 30m vault run --secret NAME=<reference> -- ./job.sh`,
-  where `vault run` receives `SIGTERM` and forwards it.
+  `vivere run -- timeout --foreground --signal=TERM 30m vault run --secret NAME=<reference> -- ./job.sh`,
+  where `vault run` receives `SIGTERM` and forwards it. `--foreground` makes
+  `timeout` signal `vault run` alone rather than its whole process group, so
+  the job receives the signal once.
 - vivere passes the command's exit code back, capped at 255, so `vault run`'s
   codes reach cron or CI unchanged.
 
@@ -753,7 +769,7 @@ code; a test holds the two tables to the same codes and meanings.
 | 112 | Incomplete: the server marked a result truncated where a complete one was required | `vault list` and `vault search` with `--complete`, and every command that takes a reference when the search that resolves a name reference was truncated |
 | 113 | Interactive shell refused as the target | `vault run`, before any request, for a shell with nothing to run, unless `--allow-interactive-shell` is given |
 | 114 | Child could not be started: not found or not executable | `vault run`, before any request, for a command not found, not executable, or on Windows a batch file, and for a start the operating system refuses |
-| 115 | Interrupted before any child was started | every command, on Ctrl+C or `SIGTERM` before anything is written, and `vault run` before its child starts; a write interrupted in flight says it may have been applied |
+| 115 | Interrupted before any child was started | every command, on Ctrl+C, Ctrl+Break, `SIGTERM`, `SIGQUIT`, or `SIGHUP` before anything is written, and `vault run` before its child starts; a write interrupted in flight says it may have been applied |
 | 116 | Delivery to the child failed after it started; the child is terminated | nothing yet: `vault run`'s delivery outside the environment, [vault-cli#3](https://github.com/bergesenlabs/vault-cli/issues/3) |
 | 117 | Internal error in the CLI; a started child is terminated | every command, including a write error on stdout part way through the output; `vault run` after its child started, once the child is killed and reaped |
 | 118 | Version conflict: the server answered 412 to every attempt, because the entry changed between the read a write was built from and the write | every command, by the status alone, though Vault answers 412 only to a write that sent `If-Match`: `vault set`, `vault unset`, and `vault delete` after the write was tried three times, each from a fresh read, with nothing written; any other command after its one request, unretried |

@@ -63,14 +63,16 @@ internal abstract class ChildProcess : IDisposable
 /// the CLI's terminal, pipes, and files.
 /// </para>
 /// <para>
-/// Forwarding: on POSIX, <c>SIGTERM</c> is always sent on, and so is
-/// <c>SIGINT</c> unless the CLI is in the foreground process group of its
-/// controlling terminal. There, a Ctrl+C typed at the terminal has already
-/// reached the child, which shares that group, and a second copy would land
-/// in the child's own handler for the first. On Windows the console delivers
-/// Ctrl+C and Ctrl+Break to every process attached to it, the child
-/// included, so nothing is sent on; the CLI only keeps itself alive until the
-/// child exits.
+/// Forwarding: on POSIX, <c>SIGTERM</c> and <c>SIGHUP</c> are always sent
+/// on, and so are <c>SIGINT</c> and <c>SIGQUIT</c> unless the CLI is in the
+/// foreground process group of its controlling terminal. There, a Ctrl+C or
+/// a Ctrl+Backslash typed at the terminal has already reached the child,
+/// which shares that group, and a second copy would land in the child's own
+/// handler for the first. On Windows the console delivers Ctrl+C,
+/// Ctrl+Break, and a closing window to every process attached to it, the
+/// child included, so nothing is sent on; the CLI only keeps itself alive
+/// until the child exits, which for a closing window Windows allows for a
+/// few seconds.
 /// </para>
 /// </remarks>
 internal sealed partial class ProcessChildLauncher : ChildLauncher
@@ -153,16 +155,26 @@ internal sealed partial class ProcessChildLauncher : ChildLauncher
     }
 
     /// <summary>
-    /// The POSIX signal number, which Linux and macOS share for these two.
+    /// The POSIX signal number, which Linux and macOS share for these four.
     /// </summary>
     private static int? Number(PosixSignal signal)
     {
         return signal switch
         {
+            PosixSignal.SIGHUP => 1,
             PosixSignal.SIGINT => 2,
+            PosixSignal.SIGQUIT => 3,
             PosixSignal.SIGTERM => 15,
             _ => null,
         };
+    }
+
+    /// <summary>
+    /// The signals a terminal sends its whole foreground process group.
+    /// </summary>
+    private static bool FromTerminal(PosixSignal signal)
+    {
+        return signal is PosixSignal.SIGINT or PosixSignal.SIGQUIT;
     }
 
     private sealed class ProcessChild(Process process) : ChildProcess
@@ -182,7 +194,7 @@ internal sealed partial class ProcessChildLauncher : ChildLauncher
                 return;
             }
 
-            if (signal == PosixSignal.SIGINT && InTerminalForeground())
+            if (FromTerminal(signal) && InTerminalForeground())
             {
                 return;
             }

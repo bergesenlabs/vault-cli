@@ -16,6 +16,8 @@ internal static class Program
             using CliInterrupt interrupt = new();
             using PosixSignalRegistration? sigint = OnSignal(PosixSignal.SIGINT, interrupt);
             using PosixSignalRegistration? sigterm = OnSignal(PosixSignal.SIGTERM, interrupt);
+            using PosixSignalRegistration? sigquit = OnSignal(PosixSignal.SIGQUIT, interrupt);
+            using PosixSignalRegistration? sighup = OnSignal(PosixSignal.SIGHUP, interrupt);
             await using Stream stdout = Console.OpenStandardOutput();
             return await VaultCli.RunAsync(new CliInvocation(
                 args,
@@ -53,10 +55,11 @@ internal static class Program
     }
 
     /// <summary>
-    /// Ctrl+C and <c>SIGTERM</c> cancel the run rather than kill the process,
-    /// so it exits 115 on its own terms with nothing on stdout. Once
-    /// <c>vault run</c> has started its child, they are the child's instead,
-    /// and the CLI stays until the child exits.
+    /// Ctrl+C, <c>SIGTERM</c>, <c>SIGQUIT</c> (Ctrl+Break on Windows), and
+    /// <c>SIGHUP</c> cancel the run rather than kill the process, so it exits
+    /// 115 on its own terms with nothing on stdout. Once <c>vault run</c> has
+    /// started its child, they are the child's instead, and the CLI stays
+    /// until the child exits.
     /// </summary>
     private static PosixSignalRegistration? OnSignal(PosixSignal signal, CliInterrupt interrupt)
     {

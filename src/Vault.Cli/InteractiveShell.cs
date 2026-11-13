@@ -18,16 +18,19 @@ namespace Vault.Cli;
 /// <para>
 /// Each family has its own grammar for "run this and exit". A POSIX shell
 /// is interactive with no operand, or with <c>-i</c> or <c>-s</c>; given
-/// <c>-c</c> or a script it is not. <c>cmd</c> is interactive unless
+/// <c>-c</c> or a script it is not, and an option the rule does not know is
+/// taken to take no value. fish, nu, xonsh, and elvish, whose options are
+/// their own, run only with <c>-c</c> and a command, or a script, first.
+/// <c>cmd</c> is interactive unless
 /// <c>/c</c> or <c>/r</c> comes before any <c>/k</c>. PowerShell is
 /// interactive without <c>-Command</c>, <c>-File</c>,
 /// <c>-EncodedCommand</c>, <c>-CommandWithArgs</c>, or a positional script
 /// or command, with <c>-Command -</c> or <c>-File -</c>, which read stdin,
 /// and with <c>-NoExit</c> or <c>-Interactive</c>. A name BusyBox runs as a
 /// shell, through a link or as <c>busybox sh</c>, takes the POSIX rule, and
-/// <c>busybox</c> alone is refused. Where the grammar is in doubt the rule
-/// refuses, because <c>--allow-interactive-shell</c> is there for a target
-/// that is not what it looks like.
+/// <c>busybox</c> alone is refused. Where the PowerShell grammar is in doubt
+/// the rule refuses, because <c>--allow-interactive-shell</c> is there for a
+/// target that is not what it looks like.
 /// </para>
 /// </remarks>
 internal static class InteractiveShell
@@ -39,7 +42,16 @@ internal static class InteractiveShell
     private static readonly FrozenSet<string> PosixShells = FrozenSet.Create(
         StringComparer.Ordinal,
         "sh", "bash", "rbash", "dash", "zsh", "ksh", "ksh93", "mksh", "lksh", "oksh", "pdksh", "yash", "posh",
-        "ash", "hush", "fish", "csh", "tcsh", "nu", "xonsh", "elvish");
+        "ash", "hush", "csh", "tcsh");
+
+    /// <summary>
+    /// Shells whose options are their own rather than the POSIX family's,
+    /// several of them taking a value and then staying interactive, so only
+    /// the two forms that run and exit are let through.
+    /// </summary>
+    private static readonly FrozenSet<string> StrictShells = FrozenSet.Create(
+        StringComparer.Ordinal,
+        "fish", "nu", "xonsh", "elvish");
 
     private static readonly FrozenSet<string> PowerShells = FrozenSet.Create(
         StringComparer.Ordinal,
@@ -70,6 +82,7 @@ internal static class InteractiveShell
         foreach (string name in new[] { startedName, canonicalName }.Distinct(StringComparer.Ordinal))
         {
             bool interactive = (PosixShells.Contains(name) && IsInteractivePosix(arguments))
+                || (StrictShells.Contains(name) && IsInteractiveStrict(arguments))
                 || (PowerShells.Contains(name) && IsInteractivePowerShell(arguments, windows))
                 || (windows && name == Cmd && IsInteractiveCmd(arguments));
             if (interactive)
@@ -144,12 +157,6 @@ internal static class InteractiveShell
                 string name = argument.Split('=', 2)[0];
                 switch (name)
                 {
-                    case "--interactive":
-                        return true;
-                    case "--command" or "--commands":
-                        command = true;
-                        index += argument.Contains('=', StringComparison.Ordinal) ? 1 : 2;
-                        continue;
                     case "--rcfile" or "--init-file":
                         index += argument.Contains('=', StringComparison.Ordinal) ? 1 : 2;
                         continue;
@@ -180,6 +187,35 @@ internal static class InteractiveShell
         }
 
         return !command && index >= arguments.Count;
+    }
+
+    /// <summary>
+    /// fish, nu, xonsh, and elvish run and exit only when the first argument
+    /// is <c>-c</c> (or fish's <c>--command</c>, nu's <c>--commands</c>) with a
+    /// command after it, or a script. Every other option is refused, because
+    /// several of theirs take a value and then stay, such as fish's
+    /// <c>-C</c>, nu's <c>-e</c>, and elvish's <c>-rc</c>.
+    /// </summary>
+    private static bool IsInteractiveStrict(IReadOnlyList<string> arguments)
+    {
+        if (arguments.Count == 0)
+        {
+            return true;
+        }
+
+        string first = arguments[0];
+        if (first is "-c" or "--command" or "--commands")
+        {
+            return arguments.Count < 2;
+        }
+
+        if (first.StartsWith("--command=", StringComparison.Ordinal)
+            || first.StartsWith("--commands=", StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        return first.StartsWith('-');
     }
 
     /// <summary>

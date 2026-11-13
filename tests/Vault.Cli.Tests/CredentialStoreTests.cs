@@ -297,6 +297,10 @@ public sealed partial class CredentialStoreTests
     [InlineData("vaults")]
     [InlineData("list", "--vault", "Ops")]
     [InlineData("search", "deploy")]
+    [InlineData("create", "--vault", "Ops", "--template", "SecureNote", "--title", "Note")]
+    [InlineData("set", "Ops/Deploy/Token", "--stdin")]
+    [InlineData("unset", "Ops/Deploy/Token")]
+    [InlineData("delete", "Ops/Deploy")]
     public void EveryCommandTakesTheOption(params string[] command)
     {
         CliArguments arguments = CliArguments.Parse([.. command, CliArguments.KeyCredentialOption, Target]);

@@ -120,6 +120,28 @@ internal sealed record EntryReference
         [NotNullWhen(true)] out EntryReference? reference,
         [NotNullWhen(false)] out string? error)
     {
+        return TryParse(text, totp ? Shape.Totp : Shape.Field, out reference, out error);
+    }
+
+    /// <summary>
+    /// Parses <paramref name="text"/> as a reference to a whole entry, with no
+    /// field part: the form <c>vault delete</c> takes, which is the same
+    /// grammar as a reference with <c>--totp</c>.
+    /// </summary>
+    public static bool TryParseEntry(
+        string text,
+        [NotNullWhen(true)] out EntryReference? reference,
+        [NotNullWhen(false)] out string? error)
+    {
+        return TryParse(text, Shape.Entry, out reference, out error);
+    }
+
+    private static bool TryParse(
+        string text,
+        Shape shape,
+        [NotNullWhen(true)] out EntryReference? reference,
+        [NotNullWhen(false)] out string? error)
+    {
         reference = null;
         if (text.Length == 0)
         {
@@ -145,16 +167,20 @@ internal sealed record EntryReference
             parts[index] = part;
         }
 
-        int entryParts = totp ? parts.Length : parts.Length - 1;
-        string? field = totp ? null : parts[^1];
+        bool hasField = shape == Shape.Field;
+        int entryParts = hasField ? parts.Length - 1 : parts.Length;
+        string? field = hasField ? parts[^1] : null;
         switch (entryParts)
         {
             case 1:
                 if (!Guid.TryParseExact(parts[0], IdFormat, out Guid entryId))
                 {
-                    error = totp
-                        ? "an id reference with --totp is the entry id alone, in the 36-character form with hyphens"
-                        : "an id reference is <entry-id>/<field>, with the entry id in the 36-character form with hyphens";
+                    error = shape switch
+                    {
+                        Shape.Totp => "an id reference with --totp is the entry id alone, in the 36-character form with hyphens",
+                        Shape.Entry => "an id reference to an entry is the entry id alone, in the 36-character form with hyphens",
+                        _ => "an id reference is <entry-id>/<field>, with the entry id in the 36-character form with hyphens",
+                    };
                     return false;
                 }
 
@@ -173,9 +199,12 @@ internal sealed record EntryReference
                 return true;
 
             default:
-                error = totp
-                    ? "with --totp a reference is <entry-id>, <vault>/<title>, or <vault>/<collection>/<title>"
-                    : "a reference is <entry-id>/<field>, <vault>/<title>/<field>, or <vault>/<collection>/<title>/<field>";
+                error = shape switch
+                {
+                    Shape.Totp => "with --totp a reference is <entry-id>, <vault>/<title>, or <vault>/<collection>/<title>",
+                    Shape.Entry => "an entry reference is <entry-id>, <vault>/<title>, or <vault>/<collection>/<title>",
+                    _ => "a reference is <entry-id>/<field>, <vault>/<title>/<field>, or <vault>/<collection>/<title>/<field>",
+                };
                 return false;
         }
     }
@@ -276,5 +305,18 @@ internal sealed record EntryReference
         value = unescaped.ToString();
         error = null;
         return true;
+    }
+
+    /// <summary>Which parts a reference has after its entry part.</summary>
+    private enum Shape
+    {
+        /// <summary>A field part, as <c>vault get</c>, <c>vault set</c>, and <c>vault unset</c> take.</summary>
+        Field,
+
+        /// <summary>No field part, because <c>--totp</c> replaces it.</summary>
+        Totp,
+
+        /// <summary>No field part, because the reference names a whole entry.</summary>
+        Entry,
     }
 }

@@ -167,7 +167,7 @@ public sealed class GetCommandTests
     [InlineData(HttpStatusCode.NotFound, 106)]
     [InlineData(HttpStatusCode.MethodNotAllowed, 111)]
     [InlineData(HttpStatusCode.Conflict, 108)]
-    [InlineData(HttpStatusCode.PreconditionFailed, 108)]
+    [InlineData(HttpStatusCode.PreconditionFailed, 118)]
     [InlineData(HttpStatusCode.RequestEntityTooLarge, 111)]
     [InlineData((HttpStatusCode)418, 111)]
     [InlineData(HttpStatusCode.PreconditionRequired, 108)]

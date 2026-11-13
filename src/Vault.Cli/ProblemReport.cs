@@ -57,6 +57,7 @@ internal static class ProblemReport
             CliExitCode.Forbidden => "the agent key does not hold the permission this needs",
             CliExitCode.Absent => "not found, or outside what the agent key can reach",
             CliExitCode.Conflict => "the server reported a conflict or an unmet precondition",
+            CliExitCode.VersionConflict => "the entry changed after it was read, so the write was refused",
             CliExitCode.RateLimited => "rate limited; try again later",
             CliExitCode.RequestRefused => "the server refused the request",
             _ => "the server failed or answered in a way vault does not expect",

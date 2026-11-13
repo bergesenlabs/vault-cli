@@ -16,6 +16,18 @@ internal enum CliCommand
 
     /// <summary><c>vault search</c>: the entries matching a query, up to a limit.</summary>
     Search,
+
+    /// <summary><c>vault create</c>: a new entry, its values from stdin or the server's generator.</summary>
+    Create,
+
+    /// <summary><c>vault set</c>: add or change one field from stdin, keeping every other field.</summary>
+    Set,
+
+    /// <summary><c>vault unset</c>: drop one field, keeping every other field.</summary>
+    Unset,
+
+    /// <summary><c>vault delete</c>: park an entry for the owner to decide on.</summary>
+    Delete,
 }
 
 /// <summary>Which form a listing is written in.</summary>
@@ -38,8 +50,11 @@ internal enum CliOutputMode
 /// <remarks>
 /// <para>
 /// <c>vault get &lt;reference&gt;</c>, <c>vault vaults</c>, <c>vault list</c>,
-/// and <c>vault search &lt;query&gt;</c>, each with the options its usage line
-/// names. Options may come before or after the command, an option that takes
+/// <c>vault search &lt;query&gt;</c>, <c>vault create</c>,
+/// <c>vault set &lt;reference&gt;</c>, <c>vault unset &lt;reference&gt;</c>,
+/// and <c>vault delete &lt;reference&gt;</c>, each with the options its usage
+/// line names. No option takes a field's value: a value comes on stdin or from
+/// the server's generator (ADR 0015, note of 2026-11-13, "Writes"). Options may come before or after the command, an option that takes
 /// a value takes it as the next argument or after <c>=</c>, and <c>--</c> ends
 /// the options so a reference or a query that starts with <c>-</c> can still
 /// be given.
@@ -67,7 +82,10 @@ internal sealed record CliArguments(
     string? Collection,
     int? Limit,
     bool Complete,
-    CliOutputMode Output)
+    CliOutputMode Output,
+    CreateOptions? Create = null,
+    bool Stdin = false,
+    bool? Sensitive = null)
 {
     public const string GetCommand = "get";
 
@@ -76,6 +94,14 @@ internal sealed record CliArguments(
     public const string ListCommand = "list";
 
     public const string SearchCommand = "search";
+
+    public const string CreateCommand = "create";
+
+    public const string SetCommand = "set";
+
+    public const string UnsetCommand = "unset";
+
+    public const string DeleteCommand = "delete";
 
     public const string TotpOption = "--totp";
 
@@ -97,6 +123,28 @@ internal sealed record CliArguments(
 
     public const string TableOption = "--table";
 
+    public const string TemplateOption = "--template";
+
+    public const string TitleOption = "--title";
+
+    public const string StdinOption = "--stdin";
+
+    public const string GenerateOption = "--generate";
+
+    public const string StyleOption = "--style";
+
+    public const string LengthOption = "--length";
+
+    public const string WordCountOption = "--word-count";
+
+    public const string CharacterSetsOption = "--character-sets";
+
+    public const string AvoidAmbiguousOption = "--avoid-ambiguous";
+
+    public const string SensitiveOption = "--sensitive";
+
+    public const string PlainOption = "--plain";
+
     public const string GetUsage =
         "usage: vault get <reference> [--totp] [--newline] [--url <https-url>]"
         + " [--key-file <path> | --key-credential <target>]";
@@ -115,13 +163,34 @@ internal sealed record CliArguments(
         + " [--complete] [--json | --table] [--url <https-url>]"
         + " [--key-file <path> | --key-credential <target>]";
 
+    public const string CreateUsage =
+        "usage: vault create (--vault <vault> [--collection <collection>] | --collection <collection>)"
+        + " --template <template> --title <title> [--stdin]"
+        + " [--generate [--style <style>] [--length <n>] [--word-count <n>]"
+        + " [--character-sets <set,...>] [--avoid-ambiguous]] [--url <https-url>]"
+        + " [--key-file <path> | --key-credential <target>]";
+
+    public const string SetUsage =
+        "usage: vault set <reference> --stdin [--sensitive | --plain] [--url <https-url>]"
+        + " [--key-file <path> | --key-credential <target>]";
+
+    public const string UnsetUsage =
+        "usage: vault unset <reference> [--url <https-url>]"
+        + " [--key-file <path> | --key-credential <target>]";
+
+    public const string DeleteUsage =
+        "usage: vault delete <entry-reference> [--url <https-url>]"
+        + " [--key-file <path> | --key-credential <target>]";
+
     /// <summary>
     /// The usage line for a failure that cannot be pinned to one command: no
     /// command, an unknown one, or a malformed or unknown option.
     /// </summary>
     public const string Usage =
-        "usage: vault <get|vaults|list|search> ...: vault get <reference>, vault vaults,"
-        + " vault list --vault <vault>, vault search <query>";
+        "usage: vault <get|vaults|list|search|create|set|unset|delete> ...: vault get <reference>,"
+        + " vault vaults, vault list --vault <vault>, vault search <query>,"
+        + " vault create --template <template> --title <title>, vault set <reference> --stdin,"
+        + " vault unset <reference>, vault delete <entry-reference>";
 
     private const string EndOfOptions = "--";
 
@@ -131,6 +200,14 @@ internal sealed record CliArguments(
 
     private static readonly string[] ListingOptions =
         [VaultOption, CollectionOption, LimitOption, CompleteOption, JsonOption, TableOption];
+
+    private static readonly string[] GenerationOptions =
+        [StyleOption, LengthOption, WordCountOption, CharacterSetsOption, AvoidAmbiguousOption];
+
+    private static readonly string[] CreateOptionNames =
+        [VaultOption, CollectionOption, TemplateOption, TitleOption, StdinOption, GenerateOption, .. GenerationOptions];
+
+    private static readonly string[] SetOptions = [StdinOption, SensitiveOption, PlainOption];
 
     public static CliArguments Parse(IReadOnlyList<string> arguments)
     {
@@ -165,6 +242,12 @@ internal sealed record CliArguments(
                 case VaultOption:
                 case CollectionOption:
                 case LimitOption:
+                case TemplateOption:
+                case TitleOption:
+                case StyleOption:
+                case LengthOption:
+                case WordCountOption:
+                case CharacterSetsOption:
                     if (options.ContainsKey(name))
                     {
                         throw Failure($"{name} is given more than once", Usage);
@@ -178,6 +261,11 @@ internal sealed record CliArguments(
                 case CompleteOption:
                 case JsonOption:
                 case TableOption:
+                case StdinOption:
+                case GenerateOption:
+                case AvoidAmbiguousOption:
+                case SensitiveOption:
+                case PlainOption:
                     if (equals >= 0)
                     {
                         throw Failure($"{name} takes no value", Usage);
@@ -208,6 +296,10 @@ internal sealed record CliArguments(
             VaultsCommand => (CliCommand.Vaults, VaultsUsage, VaultsOptions, null),
             ListCommand => (CliCommand.List, ListUsage, ListingOptions, null),
             SearchCommand => (CliCommand.Search, SearchUsage, ListingOptions, "query"),
+            CreateCommand => (CliCommand.Create, CreateUsage, CreateOptionNames, null),
+            SetCommand => (CliCommand.Set, SetUsage, SetOptions, "reference"),
+            UnsetCommand => (CliCommand.Unset, UnsetUsage, [], "reference"),
+            DeleteCommand => (CliCommand.Delete, DeleteUsage, [], "reference"),
             _ => throw Failure("unknown command", Usage),
         };
 
@@ -223,6 +315,16 @@ internal sealed record CliArguments(
         if (options.ContainsKey(JsonOption) && options.ContainsKey(TableOption))
         {
             throw Failure($"{JsonOption} and {TableOption} cannot be combined", usage);
+        }
+
+        if (options.ContainsKey(SensitiveOption) && options.ContainsKey(PlainOption))
+        {
+            throw Failure($"{SensitiveOption} and {PlainOption} cannot be combined", usage);
+        }
+
+        if (command == CliCommand.Set && !options.ContainsKey(StdinOption))
+        {
+            throw Failure($"vault set needs {StdinOption}, because a value never comes on the command line", usage);
         }
 
         int expected = argumentName is null ? 1 : 2;
@@ -243,7 +345,7 @@ internal sealed record CliArguments(
         string? argumentValue = argumentName is null ? null : positional[1];
         return new CliArguments(
             command,
-            command == CliCommand.Get ? argumentValue : null,
+            command == CliCommand.Search ? null : argumentValue,
             command == CliCommand.Search ? argumentValue : null,
             options.ContainsKey(TotpOption),
             options.ContainsKey(NewlineOption),
@@ -256,7 +358,78 @@ internal sealed record CliArguments(
             options.ContainsKey(CompleteOption),
             options.ContainsKey(JsonOption) ? CliOutputMode.Json
                 : options.ContainsKey(TableOption) ? CliOutputMode.Table
-                : CliOutputMode.Automatic);
+                : CliOutputMode.Automatic,
+            command == CliCommand.Create ? ParseCreate(options, usage) : null,
+            options.ContainsKey(StdinOption),
+            options.ContainsKey(SensitiveOption) ? true
+                : options.ContainsKey(PlainOption) ? false
+                : null);
+    }
+
+    /// <summary>
+    /// What <c>vault create</c> needs beyond its containers: the template and
+    /// the title, each required and never only whitespace, and the generation
+    /// constraints, which are refused without <c>--generate</c> rather than
+    /// sent for the server to refuse. Whether a template, a style, or a set
+    /// name exists, and whether a constraint is inside the policy, is the
+    /// server's to judge, so each is sent as given.
+    /// </summary>
+    private static CreateOptions ParseCreate(Dictionary<string, string?> options, string usage)
+    {
+        if (!options.ContainsKey(VaultOption) && !options.ContainsKey(CollectionOption))
+        {
+            throw Failure($"vault create needs {VaultOption}, {CollectionOption}, or both", usage);
+        }
+
+        string template = Required(options, TemplateOption, "a template", usage);
+        string title = Required(options, TitleOption, "a title", usage);
+        bool generate = options.ContainsKey(GenerateOption);
+        if (!generate && GenerationOptions.FirstOrDefault(options.ContainsKey) is string constraint)
+        {
+            throw Failure($"{constraint} needs {GenerateOption}", usage);
+        }
+
+        string? style = null;
+        if (options.TryGetValue(StyleOption, out string? givenStyle))
+        {
+            style = string.IsNullOrWhiteSpace(givenStyle)
+                ? throw Failure($"{StyleOption} needs a style", usage)
+                : givenStyle;
+        }
+
+        return new CreateOptions(
+            template,
+            title,
+            generate,
+            style,
+            WholeNumber(options, LengthOption, usage),
+            WholeNumber(options, WordCountOption, usage),
+            CharacterSets(options, usage),
+            options.ContainsKey(AvoidAmbiguousOption));
+    }
+
+    private static string Required(Dictionary<string, string?> options, string name, string what, string usage)
+    {
+        return options.TryGetValue(name, out string? value) && !string.IsNullOrWhiteSpace(value)
+            ? value
+            : throw Failure($"vault create needs {name} with {what}", usage);
+    }
+
+    /// <summary>
+    /// The character sets, separated by commas. An empty name between commas
+    /// is refused, because it could only be a typing mistake.
+    /// </summary>
+    private static string[]? CharacterSets(Dictionary<string, string?> options, string usage)
+    {
+        if (!options.TryGetValue(CharacterSetsOption, out string? value))
+        {
+            return null;
+        }
+
+        string[] names = [.. (value ?? string.Empty).Split(',').Select(name => name.Trim())];
+        return names.Any(name => name.Length == 0)
+            ? throw Failure($"{CharacterSetsOption} needs set names separated by commas", usage)
+            : names;
     }
 
     /// <summary>
@@ -284,7 +457,16 @@ internal sealed record CliArguments(
     /// </summary>
     private static int? ParseLimit(Dictionary<string, string?> options, string usage)
     {
-        if (!options.TryGetValue(LimitOption, out string? value))
+        return WholeNumber(options, LimitOption, usage);
+    }
+
+    /// <summary>
+    /// A whole-number option, <c>--limit</c>, <c>--length</c>, or
+    /// <c>--word-count</c>, whose range is the server's to judge.
+    /// </summary>
+    private static int? WholeNumber(Dictionary<string, string?> options, string name, string usage)
+    {
+        if (!options.TryGetValue(name, out string? value))
         {
             return null;
         }
@@ -299,8 +481,8 @@ internal sealed record CliArguments(
                 NumberStyles.AllowLeadingSign,
                 CultureInfo.InvariantCulture,
                 out _)
-            ? throw Failure($"{LimitOption} is out of range", usage)
-            : throw Failure($"{LimitOption} needs a whole number", usage);
+            ? throw Failure($"{name} is out of range", usage)
+            : throw Failure($"{name} needs a whole number", usage);
     }
 
     /// <summary>
@@ -328,3 +510,16 @@ internal sealed record CliArguments(
         return new CliFailure(CliExitCode.Usage, $"{message}; {usage}");
     }
 }
+
+/// <summary>
+/// The options of <c>vault create</c> other than its containers.
+/// </summary>
+internal sealed record CreateOptions(
+    string Template,
+    string Title,
+    bool Generate,
+    string? Style,
+    int? Length,
+    int? WordCount,
+    IReadOnlyList<string>? CharacterSets,
+    bool AvoidAmbiguous);

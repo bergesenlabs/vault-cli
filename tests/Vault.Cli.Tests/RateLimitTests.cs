@@ -205,7 +205,7 @@ public sealed class RateLimitTests
     [InlineData(HttpStatusCode.Forbidden, 105)]
     [InlineData(HttpStatusCode.NotFound, 106)]
     [InlineData(HttpStatusCode.Conflict, 108)]
-    [InlineData(HttpStatusCode.PreconditionFailed, 108)]
+    [InlineData(HttpStatusCode.PreconditionFailed, 118)]
     [InlineData(HttpStatusCode.PreconditionRequired, 108)]
     [InlineData(HttpStatusCode.ServiceUnavailable, 110)]
     public async Task OtherRefusalsAreAttemptedExactlyOnce(HttpStatusCode status, int expected)

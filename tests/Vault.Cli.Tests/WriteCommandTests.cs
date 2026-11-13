@@ -1,0 +1,909 @@
+using System.Net;
+using System.Text;
+
+namespace Vault.Cli.Tests;
+
+/// <summary>
+/// <c>vault create</c>, <c>vault set</c>, <c>vault unset</c>, and
+/// <c>vault delete</c> against a fake REST v1 server: what each sends, that a
+/// value only ever comes from stdin or the server's generator, that every
+/// field a write does not change is kept by id without its value, the
+/// <c>If-Match</c> and <c>Idempotency-Key</c> headers, the 412 retry and its
+/// cap, and that no value ever reaches stdout or stderr.
+/// </summary>
+public sealed class WriteCommandTests
+{
+    private const string Vault = "11111111-1111-4111-8111-111111111111";
+
+    private const string Other = "22222222-2222-4222-8222-222222222222";
+
+    private const string Copilot = "33333333-3333-4333-8333-333333333333";
+
+    private const string NewEntry = "44444444-4444-4444-8444-444444444444";
+
+    private const string TitleId = "a0000000-0000-4000-8000-000000000001";
+
+    private const string UsernameId = "a0000000-0000-4000-8000-000000000002";
+
+    private const string PasswordId = "a0000000-0000-4000-8000-000000000003";
+
+    private const string CustomId = "a0000000-0000-4000-8000-000000000004";
+
+    private const string Time = "2026-11-13T09:30:00+00:00";
+
+    private const string VaultsPath = "/api/v1/vaults";
+
+    private const string EntriesPath = "/api/v1/entries";
+
+    private const string SearchPath = "/api/v1/entries/search";
+
+    private const string Secret = "S3CRET-VALUE-written-from-stdin-0042";
+
+    private const string Generated = "GENERATED-VALUE-the-server-chose-9931";
+
+    private const string VaultsBody =
+        $$"""
+        {"items":[
+          {"id":"{{Vault}}","name":"Personal","createdAtUtc":"{{Time}}","updatedAtUtc":"{{Time}}","collections":[]},
+          {"id":"{{Other}}","name":"Agents","createdAtUtc":"{{Time}}","updatedAtUtc":"{{Time}}",
+           "collections":[{"id":"{{Copilot}}","vaultId":"{{Other}}","name":"copilot","createdAtUtc":"{{Time}}","updatedAtUtc":"{{Time}}"}]}
+        ]}
+        """;
+
+    /// <summary><see cref="CliHarness.EntryId"/>, as a constant an attribute can name.</summary>
+    private const string Entry = "3f2a8c1e-5b7d-4e9f-a0c1-2d3e4f5a6b7c";
+
+    private const string EntryPath = $"/api/v1/entries/{Entry}";
+
+    private readonly string key = CliHarness.IssuedKey();
+
+    // create
+
+    [Fact]
+    public async Task CreateSendsTheTitleAndTheStdinFieldsWithAFreshIdempotencyKeyAndPrintsTheIdAndVersion()
+    {
+        WriteServer server = Created();
+
+        CliRun run = await Run(
+            server,
+            $$"""{"fields":[{"name":"Username","value":"deploy"},{"name":"Password","value":"{{Secret}}","sensitive":true}]}""",
+            "create", "--vault", Vault, "--template", "WebsiteLogin", "--title", "Build server", "--stdin");
+
+        Assert.Equal(0, run.ExitCode);
+        Assert.Equal($"{{\"id\":\"{NewEntry}\",\"version\":1}}\n", run.StdoutText);
+        SeenRequest post = Assert.Single(server.Requests);
+        Assert.Equal(HttpMethod.Post, post.Method);
+        Assert.Equal(EntriesPath, post.PathAndQuery);
+        Assert.Equal("application/json", post.ContentType);
+        Assert.Null(post.IfMatch);
+        Assert.True(Guid.TryParseExact(post.IdempotencyKey, "D", out _));
+        Assert.Equal(
+            $$"""{"vaultId":"{{Vault}}","template":"WebsiteLogin","fields":[{"name":"Title","value":"Build server"},"""
+                + $$"""{"name":"Username","value":"deploy"},{"name":"Password","value":"{{Secret}}","sensitive":true}]}""",
+            post.Body);
+        AssertNoValue(run, Secret);
+    }
+
+    [Fact]
+    public async Task EachCreateSendsItsOwnIdempotencyKey()
+    {
+        WriteServer server = Created();
+        string[] arguments = ["create", "--vault", Vault, "--template", "SecureNote", "--title", "Note"];
+
+        Assert.Equal(0, (await Run(server, null, arguments)).ExitCode);
+        Assert.Equal(0, (await Run(server, null, arguments)).ExitCode);
+
+        Assert.Equal(2, server.Requests.Select(request => request.IdempotencyKey).Distinct().Count());
+    }
+
+    /// <summary>
+    /// The generated value comes back once, on the create's 201, and the CLI
+    /// prints only the id and the version. Each constraint is sent beside the
+    /// flag, as given.
+    /// </summary>
+    [Fact]
+    public async Task AGeneratingCreateSendsTheFlagAndItsConstraintsAndNeverPrintsTheGeneratedValue()
+    {
+        WriteServer server = new WriteServer()
+            .On(HttpMethod.Get, VaultsPath, WriteServer.Json(HttpStatusCode.OK, VaultsBody))
+            .On(HttpMethod.Post, EntriesPath, WriteServer.Json(
+                HttpStatusCode.Created,
+                $$"""{"id":"{{NewEntry}}","version":1,"generatedValue":"{{Generated}}"}"""));
+
+        CliRun run = await CliHarness.RunAsync(
+            CliHarness.Environment(key),
+            _ => server,
+            null,
+            null,
+            null,
+            null,
+            [
+                "create", "--collection", "copilot", "--template", "WebsiteLogin", "--title", "example.com",
+                "--generate", "--style", "Characters", "--length", "24", "--word-count", "5",
+                "--character-sets", "Lowercase, Uppercase,Digits", "--avoid-ambiguous",
+            ],
+            stdin: new UnreadableStdin());
+
+        Assert.Equal(0, run.ExitCode);
+        Assert.Equal($"{{\"id\":\"{NewEntry}\",\"version\":1}}\n", run.StdoutText);
+        AssertNoValue(run, Generated);
+        SeenRequest post = server.Requests[^1];
+        Assert.Equal(
+            $$"""{"vaultId":"{{Other}}","collectionId":"{{Copilot}}","template":"WebsiteLogin","fields":[{"name":"Title","value":"example.com"}],"generateSecret":true,"style":"Characters","length":24,"wordCount":5,"characterSets":["Lowercase","Uppercase","Digits"],"avoidAmbiguous":true}""",
+            post.Body);
+    }
+
+    /// <summary>
+    /// <c>--collection</c> alone finds its vault in the container listing,
+    /// by name or by id; <c>--vault</c> alone creates at the top of the vault.
+    /// </summary>
+    [Theory]
+    [InlineData("--collection", "copilot", Other, Copilot)]
+    [InlineData("--collection", Copilot, Other, Copilot)]
+    [InlineData("--vault", "Personal", Vault, null)]
+    public async Task TheContainersResolveToTheVaultAndCollectionTheCreateNames(
+        string option,
+        string value,
+        string vaultId,
+        string? collectionId)
+    {
+        WriteServer server = Created();
+
+        CliRun run = await Run(server, null, "create", option, value, "--template", "SecureNote", "--title", "Note");
+
+        Assert.Equal(0, run.ExitCode);
+        string body = server.Requests[^1].Body!;
+        Assert.StartsWith(
+            collectionId is null
+                ? $$"""{"vaultId":"{{vaultId}}","template":"""
+                : $$"""{"vaultId":"{{vaultId}}","collectionId":"{{collectionId}}","template":""",
+            body,
+            StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("--collection", "nothing", 106)]
+    [InlineData("--collection", "55555555-5555-4555-8555-555555555555", 106)]
+    [InlineData("--vault", "nothing", 106)]
+    public async Task AContainerTheKeyCannotSeeIsAbsentAndNothingIsCreated(string option, string value, int expected)
+    {
+        WriteServer server = Created();
+
+        CliRun run = await Run(server, null, "create", option, value, "--template", "SecureNote", "--title", "Note");
+
+        Assert.Equal(expected, run.ExitCode);
+        Assert.DoesNotContain(server.Requests, request => request.Method == HttpMethod.Post);
+    }
+
+    /// <summary>
+    /// Stdin that is not the documented shape is refused before any request,
+    /// and the diagnostic repeats none of it.
+    /// </summary>
+    [Theory]
+    [InlineData("not json")]
+    [InlineData("")]
+    [InlineData("[]")]
+    [InlineData("""{"fields":null}""")]
+    [InlineData("""{"fields":[null]}""")]
+    [InlineData("""{"fields":[{"name":"Password"}]}""")]
+    [InlineData("""{"fields":[{"value":"x"}]}""")]
+    [InlineData("""{"fields":[{"name":"Password","value":null}]}""")]
+    [InlineData("""{"fields":[{"name":"Password","value":42}]}""")]
+    [InlineData("""{"fields":[{"name":"Password","value":"x","sensative":true}]}""")]
+    [InlineData("""{"fields":[{"name":"Password","value":"x","existingFieldId":"a0000000-0000-4000-8000-000000000003"}]}""")]
+    [InlineData("""{"fields":[{"Name":"Password","value":"x"}]}""")]
+    [InlineData("""{"fields":[],"generateSecret":true}""")]
+    [InlineData("""{"fields":[{"name":"Password","value":"x","name":"Other"}]}""")]
+    public async Task StdinThatIsNotTheCreateShapeIsRefusedBeforeAnyRequest(string stdin)
+    {
+        WriteServer server = Created();
+
+        CliRun run = await Run(server, stdin, "create", "--vault", Vault, "--template", "WebsiteLogin", "--title", "T", "--stdin");
+
+        Assert.Equal(100, run.ExitCode);
+        Assert.Empty(server.Requests);
+        Assert.Contains("stdin is not the JSON vault create reads", run.Stderr, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("Title")]
+    [InlineData("title")]
+    [InlineData(" TITLE ")]
+    public async Task AFieldNamedLikeTheTitleIsRefusedBecauseTitleGivesIt(string name)
+    {
+        WriteServer server = Created();
+
+        CliRun run = await Run(
+            server,
+            $$"""{"fields":[{"name":"{{name}}","value":"x"}]}""",
+            "create", "--vault", Vault, "--template", "WebsiteLogin", "--title", "T", "--stdin");
+
+        Assert.Equal(100, run.ExitCode);
+        Assert.Contains("--title", run.Stderr, StringComparison.Ordinal);
+        Assert.Empty(server.Requests);
+    }
+
+    /// <summary>
+    /// A field whose name only resembles the title is an ordinary field.
+    /// </summary>
+    [Fact]
+    public async Task AFieldWhoseNameOnlyContainsTitleIsSent()
+    {
+        WriteServer server = Created();
+
+        CliRun run = await Run(
+            server,
+            """{"fields":[{"name":"Subtitle","value":"x"}]}""",
+            "create", "--vault", Vault, "--template", "SecureNote", "--title", "T", "--stdin");
+
+        Assert.Equal(0, run.ExitCode);
+        Assert.Contains("\"name\":\"Subtitle\"", server.Requests[^1].Body, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("create", "--template", "WebsiteLogin", "--title", "T")]
+    [InlineData("create", "--vault", Vault, "--title", "T")]
+    [InlineData("create", "--vault", Vault, "--template", "WebsiteLogin")]
+    [InlineData("create", "--vault", Vault, "--template", " ", "--title", "T")]
+    [InlineData("create", "--vault", Vault, "--template", "WebsiteLogin", "--title", " ")]
+    [InlineData("create", "--vault", Vault, "--template", "WebsiteLogin", "--title", "T", "--length", "12")]
+    [InlineData("create", "--vault", Vault, "--template", "WebsiteLogin", "--title", "T", "--style", "Words")]
+    [InlineData("create", "--vault", Vault, "--template", "WebsiteLogin", "--title", "T", "--word-count", "5")]
+    [InlineData("create", "--vault", Vault, "--template", "WebsiteLogin", "--title", "T", "--character-sets", "Digits")]
+    [InlineData("create", "--vault", Vault, "--template", "WebsiteLogin", "--title", "T", "--avoid-ambiguous")]
+    [InlineData("create", "--vault", Vault, "--template", "WebsiteLogin", "--title", "T", "--generate", "--length", "twelve")]
+    [InlineData("create", "--vault", Vault, "--template", "WebsiteLogin", "--title", "T", "--generate", "--style", " ")]
+    [InlineData("create", "--vault", Vault, "--template", "WebsiteLogin", "--title", "T", "--generate", "--character-sets", "Digits,,Symbols")]
+    [InlineData("create", "--vault", Vault, "--template", "WebsiteLogin", "--title", "T", "--sensitive")]
+    [InlineData("create", "--vault", Vault, "--template", "WebsiteLogin", "--title", "T", "--generate=yes")]
+    [InlineData("create", "extra", "--vault", Vault, "--template", "WebsiteLogin", "--title", "T")]
+    [InlineData("set", $"{Entry}/Password")]
+    [InlineData("set", $"{Entry}/Password", "--stdin", "--sensitive", "--plain")]
+    [InlineData("set", $"{Entry}/Password", "--stdin", "--totp")]
+    [InlineData("set", Entry, "--stdin")]
+    [InlineData("set", "--stdin")]
+    [InlineData("unset", $"{Entry}/Password", "--stdin")]
+    [InlineData("unset", Entry)]
+    [InlineData("delete", "a/b/c/d")]
+    [InlineData("delete", Entry, "--stdin")]
+    [InlineData("delete")]
+    public async Task AMalformedWriteCommandLineIsAUsageErrorBeforeAnyRequestOrRead(params string[] arguments)
+    {
+        WriteServer server = Created();
+
+        CliRun run = await CliHarness.RunAsync(
+            CliHarness.Environment(key),
+            _ => server,
+            null,
+            null,
+            null,
+            null,
+            arguments,
+            stdin: new UnreadableStdin());
+
+        Assert.Equal(100, run.ExitCode);
+        Assert.Empty(server.Requests);
+    }
+
+    [Fact]
+    public async Task ACreateAnsweredWithAnUndocumentedSuccessIs110()
+    {
+        WriteServer server = new WriteServer().On(
+            HttpMethod.Post,
+            EntriesPath,
+            WriteServer.Json(HttpStatusCode.OK, $$"""{"id":"{{NewEntry}}","version":1}"""));
+
+        CliRun run = await Run(server, null, "create", "--vault", Vault, "--template", "SecureNote", "--title", "T");
+
+        Assert.Equal(110, run.ExitCode);
+    }
+
+    [Theory]
+    [InlineData(409, "idempotency-key-conflict", 108)]
+    [InlineData(409, "quota-exceeded", 108)]
+    [InlineData(400, "generation-constraint-out-of-policy", 111)]
+    [InlineData(403, "forbidden", 105)]
+    [InlineData(413, "payload-too-large", 111)]
+    public async Task ACreateTheServerRefusesExitsWithTheStatusCodeAndSaysNothingWasApplied(
+        int status,
+        string type,
+        int expected)
+    {
+        WriteServer server = new WriteServer().On(HttpMethod.Post, EntriesPath, WriteServer.Problem(status, type));
+
+        CliRun run = await Run(server, null, "create", "--vault", Vault, "--template", "SecureNote", "--title", "T");
+
+        Assert.Equal(expected, run.ExitCode);
+        Assert.Contains(type, run.Stderr, StringComparison.Ordinal);
+        Assert.DoesNotContain("may have been applied", run.Stderr, StringComparison.Ordinal);
+    }
+
+    // set
+
+    /// <summary>
+    /// The field is matched as the server matches a name, ignoring case, and
+    /// keeps its stored spelling, id, and classification. Every other field
+    /// is sent with its id, name, and classification and no value, so the
+    /// server keeps what it stores, and no field is read through the field
+    /// endpoint.
+    /// </summary>
+    [Fact]
+    public async Task SetChangesTheNamedFieldAndKeepsEveryOtherByIdWithoutItsValue()
+    {
+        WriteServer server = Revisions(EntryBody(7));
+
+        CliRun run = await Run(server, Secret + "\n", "set", $"{Entry}/ password ", "--stdin");
+
+        Assert.Equal(0, run.ExitCode);
+        Assert.Equal($"{{\"id\":\"{Entry}\",\"version\":8}}\n", run.StdoutText);
+        Assert.Collection(
+            server.Requests,
+            read => Assert.Equal((HttpMethod.Get, EntryPath), (read.Method, read.PathAndQuery)),
+            write =>
+            {
+                Assert.Equal((HttpMethod.Put, EntryPath), (write.Method, write.PathAndQuery));
+                Assert.Equal("\"7\"", write.IfMatch);
+                Assert.Null(write.IdempotencyKey);
+                Assert.Equal("application/json", write.ContentType);
+                Assert.Equal(
+                    """{"template":"WebsiteLogin","fields":["""
+                        + Kept("Title", false, TitleId) + ","
+                        + Kept("Username", false, UsernameId) + ","
+                        + $$"""{"name":"Password","value":"{{Secret}}","sensitive":true,"existingFieldId":"{{PasswordId}}"},"""
+                        + Kept("API key", true, CustomId)
+                        + "]}",
+                    write.Body);
+            });
+        AssertNoValue(run, Secret);
+    }
+
+    [Theory]
+    [InlineData(new string[0], true)]
+    [InlineData(new[] { "--sensitive" }, true)]
+    [InlineData(new[] { "--plain" }, false)]
+    public async Task ANewFieldIsAddedSensitiveUnlessPlainIsGiven(string[] options, bool sensitive)
+    {
+        WriteServer server = Revisions(EntryBody(7));
+
+        CliRun run = await Run(server, Secret, ["set", $"{Entry}/Recovery code", "--stdin", .. options]);
+
+        Assert.Equal(0, run.ExitCode);
+        Assert.EndsWith(
+            $$"""{{Kept("API key", true, CustomId)}},{"name":"Recovery code","value":"{{Secret}}","sensitive":{{(sensitive ? "true" : "false")}}}]}""",
+            server.Requests[^1].Body,
+            StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("--sensitive", "Username", UsernameId, true)]
+    [InlineData("--plain", "API key", CustomId, false)]
+    public async Task AnExistingFieldTakesTheClassificationGiven(string option, string field, string id, bool sensitive)
+    {
+        WriteServer server = Revisions(EntryBody(7));
+
+        CliRun run = await Run(server, Secret, "set", $"{Entry}/{field}", "--stdin", option);
+
+        Assert.Equal(0, run.ExitCode);
+        Assert.Contains(
+            $$"""{"name":"{{field}}","value":"{{Secret}}","sensitive":{{(sensitive ? "true" : "false")}},"existingFieldId":"{{id}}"}""",
+            server.Requests[^1].Body,
+            StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// Exactly one trailing line ending is removed, a line feed or a carriage
+    /// return and line feed; anything else is the value.
+    /// </summary>
+    [Theory]
+    [InlineData("v", "v")]
+    [InlineData("v\n", "v")]
+    [InlineData("v\r\n", "v")]
+    [InlineData("v\n\n", "v\\n")]
+    [InlineData("v\r\n\r\n", "v\\r\\n")]
+    [InlineData("v\r", "v\\r")]
+    [InlineData("\nv", "\\nv")]
+    [InlineData(" v ", " v ")]
+    [InlineData("two\nlines\n", "two\\nlines")]
+    public async Task StdinLosesExactlyOneTrailingLineEnding(string stdin, string sent)
+    {
+        WriteServer server = Revisions(EntryBody(7));
+
+        CliRun run = await Run(server, stdin, "set", $"{Entry}/Password", "--stdin");
+
+        Assert.Equal(0, run.ExitCode);
+        Assert.Contains($"\"value\":\"{sent}\",", server.Requests[^1].Body, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("\n")]
+    [InlineData("\r\n")]
+    public async Task AnEmptyValueIsRefusedBeforeAnyRequest(string stdin)
+    {
+        WriteServer server = Revisions(EntryBody(7));
+
+        CliRun run = await Run(server, stdin, "set", $"{Entry}/Password", "--stdin");
+
+        Assert.Equal(100, run.ExitCode);
+        Assert.Contains("stdin is empty", run.Stderr, StringComparison.Ordinal);
+        Assert.Empty(server.Requests);
+    }
+
+    /// <summary>
+    /// 64 KiB is the most stdin may hold: the last size accepted and the first
+    /// refused.
+    /// </summary>
+    [Theory]
+    [InlineData(StdinInput.MaximumBytes, 0)]
+    [InlineData(StdinInput.MaximumBytes + 1, 100)]
+    [InlineData(StdinInput.MaximumBytes * 4, 100)]
+    public async Task StdinIsBoundedAt64KiB(int length, int expected)
+    {
+        WriteServer server = Revisions(EntryBody(7));
+
+        CliRun run = await RunBytes(server, Encoding.ASCII.GetBytes(new string('c', length)), "set", $"{Entry}/Certificate", "--stdin");
+
+        Assert.Equal(expected, run.ExitCode);
+        if (expected == 0)
+        {
+            Assert.Contains(new string('c', length), server.Requests[^1].Body, StringComparison.Ordinal);
+        }
+        else
+        {
+            Assert.Contains("64 KiB", run.Stderr, StringComparison.Ordinal);
+            Assert.Empty(server.Requests);
+        }
+    }
+
+    [Fact]
+    public async Task StdinThatIsNotUtf8IsRefusedBeforeAnyRequest()
+    {
+        WriteServer server = Revisions(EntryBody(7));
+
+        CliRun run = await RunBytes(server, [0x63, 0x61, 0x66, 0xE9], "set", $"{Entry}/Password", "--stdin");
+
+        Assert.Equal(100, run.ExitCode);
+        Assert.Contains("not UTF-8", run.Stderr, StringComparison.Ordinal);
+        Assert.Empty(server.Requests);
+    }
+
+    [Fact]
+    public async Task UnicodeOnStdinIsSentAsItIs()
+    {
+        WriteServer server = Revisions(EntryBody(7));
+
+        CliRun run = await Run(server, "café 🔑\n", "set", $"{Entry}/Password", "--stdin");
+
+        Assert.Equal(0, run.ExitCode);
+        Assert.Contains("\"value\":\"caf\\u00E9 \\uD83D\\uDD11\",", server.Requests[^1].Body, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// A terminal on stdin is refused without reading it: a typed value would
+    /// echo, and an unattended run would hang waiting for one.
+    /// </summary>
+    [Theory]
+    [InlineData("set", $"{Entry}/Password", "--stdin")]
+    [InlineData("create", "--vault", Vault, "--template", "SecureNote", "--title", "T", "--stdin")]
+    public async Task AStdinThatIsATerminalIsRefusedWithoutBeingRead(params string[] arguments)
+    {
+        WriteServer server = Revisions(EntryBody(7));
+
+        CliRun run = await CliHarness.RunAsync(
+            CliHarness.Environment(key),
+            _ => server,
+            null,
+            null,
+            null,
+            null,
+            arguments,
+            stdin: new UnreadableStdin(),
+            stdinIsTerminal: true);
+
+        Assert.Equal(100, run.ExitCode);
+        Assert.Contains("stdin is a terminal", run.Stderr, StringComparison.Ordinal);
+        Assert.Empty(server.Requests);
+    }
+
+    /// <summary>
+    /// A 412 means the entry changed after the read and nothing was written.
+    /// The write is built again from a fresh read, with the new version.
+    /// </summary>
+    [Fact]
+    public async Task A412IsRetriedFromAFreshReadWithTheNewVersion()
+    {
+        WriteServer server = new WriteServer()
+            .On(
+                HttpMethod.Get,
+                EntryPath,
+                WriteServer.Json(HttpStatusCode.OK, EntryBody(7)),
+                WriteServer.Json(HttpStatusCode.OK, EntryBody(9)))
+            .On(
+                HttpMethod.Put,
+                EntryPath,
+                WriteServer.Problem(412, "version-conflict"),
+                WriteServer.Json(HttpStatusCode.OK, $$"""{"id":"{{Entry}}","version":10}"""));
+
+        CliRun run = await Run(server, Secret, "set", $"{Entry}/Password", "--stdin");
+
+        Assert.Equal(0, run.ExitCode);
+        Assert.Equal($"{{\"id\":\"{Entry}\",\"version\":10}}\n", run.StdoutText);
+        Assert.Equal(
+            ["GET ", "PUT \"7\"", "GET ", "PUT \"9\""],
+            server.Requests.Select(request => $"{request.Method} {request.IfMatch}"));
+    }
+
+    [Theory]
+    [InlineData("set", $"{Entry}/Password", "--stdin")]
+    [InlineData("unset", $"{Entry}/Username")]
+    [InlineData("delete", Entry)]
+    public async Task AThird412Exits118AfterThreeAttemptsAndPrintsNothing(params string[] arguments)
+    {
+        WriteServer server = new WriteServer()
+            .On(HttpMethod.Get, EntryPath, WriteServer.Json(HttpStatusCode.OK, EntryBody(7)))
+            .On(HttpMethod.Put, EntryPath, WriteServer.Problem(412, "version-conflict"))
+            .On(HttpMethod.Delete, EntryPath, WriteServer.Problem(412, "version-conflict"));
+
+        CliRun run = await Run(server, Secret, arguments);
+
+        Assert.Equal(118, run.ExitCode);
+        Assert.Contains("changed again on each of 3 attempts, and nothing was written", run.Stderr, StringComparison.Ordinal);
+        Assert.Contains("(HTTP 412)", run.Stderr, StringComparison.Ordinal);
+        Assert.DoesNotContain("may have been applied", run.Stderr, StringComparison.Ordinal);
+        Assert.Equal(6, server.Requests.Count);
+        Assert.Equal(3, server.Requests.Count(request => request.Method != HttpMethod.Get));
+    }
+
+    [Theory]
+    [InlineData(409, "conflict", 108)]
+    [InlineData(428, "precondition-required", 108)]
+    [InlineData(400, "invalid-request", 111)]
+    [InlineData(403, "forbidden", 105)]
+    [InlineData(404, "not-found", 106)]
+    public async Task AnyOtherRefusalOfTheWriteIsNotRetried(int status, string type, int expected)
+    {
+        WriteServer server = new WriteServer()
+            .On(HttpMethod.Get, EntryPath, WriteServer.Json(HttpStatusCode.OK, EntryBody(7)))
+            .On(HttpMethod.Put, EntryPath, WriteServer.Problem(status, type));
+
+        CliRun run = await Run(server, Secret, "set", $"{Entry}/Password", "--stdin");
+
+        Assert.Equal(expected, run.ExitCode);
+        Assert.Equal(2, server.Requests.Count);
+        Assert.DoesNotContain("may have been applied", run.Stderr, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// Once a write is sent, a failure that does not settle whether the
+    /// server applied it says that it may have been; a refusal before the
+    /// write does not.
+    /// </summary>
+    [Theory]
+    [InlineData(true, 102)]
+    [InlineData(false, 110)]
+    public async Task AWriteWhoseOutcomeIsUnknownSaysItMayHaveBeenApplied(bool connectionFails, int expected)
+    {
+        WriteServer server = new WriteServer()
+            .On(HttpMethod.Get, EntryPath, WriteServer.Json(HttpStatusCode.OK, EntryBody(7)))
+            .On(
+                HttpMethod.Put,
+                EntryPath,
+                (_, _) => connectionFails
+                    ? throw new HttpRequestException(HttpRequestError.ConnectionError, "reset")
+                    : Task.FromResult(new HttpResponseMessage(HttpStatusCode.BadGateway)));
+
+        CliRun run = await Run(server, Secret, "set", $"{Entry}/Password", "--stdin");
+
+        Assert.Equal(expected, run.ExitCode);
+        Assert.EndsWith("; the write may have been applied, so check before retrying it\n", run.Stderr, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task AFailedReadBeforeTheWriteDoesNotSayTheWriteMayHaveBeenApplied()
+    {
+        WriteServer server = new WriteServer().On(HttpMethod.Get, EntryPath, WriteServer.Empty(HttpStatusCode.BadGateway));
+
+        CliRun run = await Run(server, Secret, "set", $"{Entry}/Password", "--stdin");
+
+        Assert.Equal(110, run.ExitCode);
+        Assert.DoesNotContain("may have been applied", run.Stderr, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task AnInterruptWhileTheWriteIsInFlightExits115AndSaysItMayHaveBeenApplied()
+    {
+        using CliInterrupt interrupt = new();
+        WriteServer server = new WriteServer()
+            .On(HttpMethod.Get, EntryPath, WriteServer.Json(HttpStatusCode.OK, EntryBody(7)))
+            .On(HttpMethod.Put, EntryPath, async (_, cancellationToken) =>
+            {
+                interrupt.Raise();
+                await Task.Delay(Timeout.Infinite, cancellationToken);
+                throw new InvalidOperationException("unreachable");
+            });
+
+        CliRun run = await CliHarness.RunAsync(
+            CliHarness.Environment(key),
+            _ => server,
+            null,
+            interrupt,
+            null,
+            null,
+            ["set", $"{Entry}/Password", "--stdin"],
+            stdin: new MemoryStream(Encoding.UTF8.GetBytes(Secret)));
+
+        Assert.Equal(115, run.ExitCode);
+        Assert.Equal(
+            "vault: interrupted while a write was in flight; the write may have been applied, so check before retrying it\n",
+            run.Stderr);
+    }
+
+    [Fact]
+    public async Task AnInterruptBeforeTheWriteSaysNothingWasWritten()
+    {
+        using CliInterrupt interrupt = new();
+        WriteServer server = new WriteServer().On(HttpMethod.Get, EntryPath, async (_, cancellationToken) =>
+        {
+            interrupt.Raise();
+            await Task.Delay(Timeout.Infinite, cancellationToken);
+            throw new InvalidOperationException("unreachable");
+        });
+
+        CliRun run = await CliHarness.RunAsync(
+            CliHarness.Environment(key),
+            _ => server,
+            null,
+            interrupt,
+            null,
+            null,
+            ["set", $"{Entry}/Password", "--stdin"],
+            stdin: new MemoryStream(Encoding.UTF8.GetBytes(Secret)));
+
+        Assert.Equal(115, run.ExitCode);
+        Assert.Equal("vault: interrupted before the value was written\n", run.Stderr);
+        Assert.DoesNotContain(server.Requests, request => request.Method == HttpMethod.Put);
+    }
+
+    /// <summary>
+    /// The name form resolves as <c>vault get</c> does, then the write reads
+    /// the entry it resolved.
+    /// </summary>
+    [Fact]
+    public async Task SetResolvesANameReferenceBeforeItReads()
+    {
+        WriteServer server = Revisions(EntryBody(7))
+            .On(HttpMethod.Get, VaultsPath, WriteServer.Json(HttpStatusCode.OK, VaultsBody))
+            .On(HttpMethod.Get, SearchPath, WriteServer.Json(
+                HttpStatusCode.OK,
+                $$"""{"items":[{"id":"{{Entry}}","vaultId":"{{Other}}","collectionId":"{{Copilot}}","template":"WebsiteLogin","title":"example.com"}],"limit":100,"truncated":false}"""));
+
+        CliRun run = await Run(server, Secret, "set", "Agents/copilot/example.com/Password", "--stdin");
+
+        Assert.Equal(0, run.ExitCode);
+        Assert.Equal(
+            [VaultsPath, SearchPath, EntryPath, EntryPath, EntryPath],
+            server.Requests.Select(request => request.PathAndQuery.Split('?')[0]));
+        Assert.Equal(HttpMethod.Put, server.Requests[^1].Method);
+    }
+
+    [Fact]
+    public async Task ARevisionReadMissingAMemberIs110AndNothingIsWritten()
+    {
+        WriteServer server = Revisions(
+            $$"""{"id":"{{Entry}}","template":"WebsiteLogin","fields":[]}""");
+
+        CliRun run = await Run(server, Secret, "set", $"{Entry}/Password", "--stdin");
+
+        Assert.Equal(110, run.ExitCode);
+        Assert.Single(server.Requests);
+    }
+
+    // unset
+
+    [Fact]
+    public async Task UnsetDropsTheNamedFieldAndKeepsEveryOtherByIdWithoutItsValue()
+    {
+        WriteServer server = Revisions(EntryBody(7));
+
+        CliRun run = await Run(server, null, "unset", $"{Entry}/api KEY");
+
+        Assert.Equal(0, run.ExitCode);
+        Assert.Equal($"{{\"id\":\"{Entry}\",\"version\":8}}\n", run.StdoutText);
+        SeenRequest write = server.Requests[^1];
+        Assert.Equal("\"7\"", write.IfMatch);
+        Assert.Equal(
+            """{"template":"WebsiteLogin","fields":["""
+                + Kept("Title", false, TitleId) + ","
+                + Kept("Username", false, UsernameId) + ","
+                + Kept("Password", true, PasswordId)
+                + "]}",
+            write.Body);
+    }
+
+    [Fact]
+    public async Task UnsettingAFieldTheEntryDoesNotHaveIsAbsentAndWritesNothing()
+    {
+        WriteServer server = Revisions(EntryBody(7));
+
+        CliRun run = await Run(server, null, "unset", $"{Entry}/Nothing");
+
+        Assert.Equal(106, run.ExitCode);
+        Assert.Contains("no field with that name", run.Stderr, StringComparison.Ordinal);
+        Assert.DoesNotContain("Nothing", run.Stderr, StringComparison.Ordinal);
+        Assert.Single(server.Requests);
+    }
+
+    [Fact]
+    public async Task AnEntryWithTwoFieldsOfTheSameNameIs110AndNothingIsWritten()
+    {
+        WriteServer server = Revisions(
+            $$"""{"id":"{{Entry}}","template":"SecureNote","version":3,"fields":[{"id":"{{TitleId}}","name":"Key","sensitive":true,"value":null},{"id":"{{CustomId}}","name":"key ","sensitive":true,"value":null}]}""");
+
+        CliRun run = await Run(server, null, "unset", $"{Entry}/KEY");
+
+        Assert.Equal(110, run.ExitCode);
+        Assert.Single(server.Requests);
+    }
+
+    // delete
+
+    [Fact]
+    public async Task DeleteSendsTheVersionReadAndReportsTheEntryParked()
+    {
+        WriteServer server = Revisions(EntryBody(7))
+            .On(HttpMethod.Delete, EntryPath, WriteServer.Empty(HttpStatusCode.NoContent));
+
+        CliRun run = await Run(server, null, "delete", Entry);
+
+        Assert.Equal(0, run.ExitCode);
+        Assert.Equal($"{{\"id\":\"{Entry}\",\"parked\":true}}\n", run.StdoutText);
+        SeenRequest delete = server.Requests[^1];
+        Assert.Equal(HttpMethod.Delete, delete.Method);
+        Assert.Equal("\"7\"", delete.IfMatch);
+        Assert.Null(delete.Body);
+        Assert.Null(delete.IdempotencyKey);
+    }
+
+    [Fact]
+    public async Task DeleteResolvesAnEntryByName()
+    {
+        WriteServer server = Revisions(EntryBody(7))
+            .On(HttpMethod.Delete, EntryPath, WriteServer.Empty(HttpStatusCode.NoContent))
+            .On(HttpMethod.Get, VaultsPath, WriteServer.Json(HttpStatusCode.OK, VaultsBody))
+            .On(HttpMethod.Get, SearchPath, WriteServer.Json(
+                HttpStatusCode.OK,
+                $$"""{"items":[{"id":"{{Entry}}","vaultId":"{{Other}}","collectionId":"{{Copilot}}","template":"WebsiteLogin","title":"example.com"}],"limit":100,"truncated":false}"""));
+
+        CliRun run = await Run(server, null, "delete", "Agents/copilot/example.com");
+
+        Assert.Equal(0, run.ExitCode);
+        Assert.Equal(HttpMethod.Delete, server.Requests[^1].Method);
+    }
+
+    [Fact]
+    public async Task ADeleteAnsweredWith200InsteadOf204Is110()
+    {
+        WriteServer server = Revisions(EntryBody(7))
+            .On(HttpMethod.Delete, EntryPath, WriteServer.Json(HttpStatusCode.OK, "{}"));
+
+        CliRun run = await Run(server, null, "delete", Entry);
+
+        Assert.Equal(110, run.ExitCode);
+        Assert.EndsWith("; the write may have been applied, so check before retrying it\n", run.Stderr, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// A stdout that fails after a write succeeded exits 117 and says the
+    /// write was applied, so the script does not run it again.
+    /// </summary>
+    [Fact]
+    public async Task AStdoutThatFailsAfterTheWriteSaysTheWriteWasApplied()
+    {
+        using CliInterrupt interrupt = new();
+        (int exitCode, string stderr) = await CliHarness.RunWithStdoutAsync(
+            CliHarness.Environment(key),
+            Created(),
+            new FailingStdout(),
+            interrupt,
+            "create", "--vault", Vault, "--template", "SecureNote", "--title", "T");
+
+        Assert.Equal(117, exitCode);
+        Assert.EndsWith("; the write itself was applied\n", stderr, StringComparison.Ordinal);
+    }
+
+    private static string Kept(string name, bool sensitive, string id)
+    {
+        return $$"""{"name":"{{name}}","value":null,"sensitive":{{(sensitive ? "true" : "false")}},"existingFieldId":"{{id}}"}""";
+    }
+
+    /// <summary>
+    /// A website login as a redacted read returns it: two standard fields
+    /// with their values, and two sensitive ones whose values are withheld.
+    /// </summary>
+    private static string EntryBody(long version)
+    {
+        return $$"""
+            {"id":"{{Entry}}","vaultId":"{{Other}}","collectionId":"{{Copilot}}","template":"WebsiteLogin","version":{{version}},
+             "createdAtUtc":"{{Time}}","updatedAtUtc":"{{Time}}","fields":[
+              {"id":"{{TitleId}}","name":"Title","sensitive":false,"value":"example.com"},
+              {"id":"{{UsernameId}}","name":"Username","sensitive":false,"value":"robin"},
+              {"id":"{{PasswordId}}","name":"Password","sensitive":true,"value":null},
+              {"id":"{{CustomId}}","name":"API key","sensitive":true,"value":null}]}
+            """;
+    }
+
+    private static WriteServer Revisions(string entry)
+    {
+        return new WriteServer()
+            .On(HttpMethod.Get, EntryPath, WriteServer.Json(HttpStatusCode.OK, entry))
+            .On(HttpMethod.Put, EntryPath, WriteServer.Json(HttpStatusCode.OK, $$"""{"id":"{{Entry}}","version":8}"""));
+    }
+
+    private static WriteServer Created()
+    {
+        return new WriteServer()
+            .On(HttpMethod.Get, VaultsPath, WriteServer.Json(HttpStatusCode.OK, VaultsBody))
+            .On(HttpMethod.Post, EntriesPath, WriteServer.Json(
+                HttpStatusCode.Created,
+                $$"""{"id":"{{NewEntry}}","version":1}"""));
+    }
+
+    private Task<CliRun> Run(WriteServer server, string? stdin, params string[] arguments)
+    {
+        return RunBytes(server, stdin is null ? null : Encoding.UTF8.GetBytes(stdin), arguments);
+    }
+
+    private Task<CliRun> RunBytes(WriteServer server, byte[]? stdin, params string[] arguments)
+    {
+        return CliHarness.RunAsync(
+            CliHarness.Environment(key),
+            _ => server,
+            null,
+            null,
+            null,
+            null,
+            arguments,
+            stdin: stdin is null ? new UnreadableStdin() : new MemoryStream(stdin));
+    }
+
+    private static void AssertNoValue(CliRun run, string value)
+    {
+        Assert.DoesNotContain(value, run.StdoutText, StringComparison.Ordinal);
+        Assert.DoesNotContain(value, run.Stderr, StringComparison.Ordinal);
+    }
+
+    private sealed class FailingStdout : Stream
+    {
+        public override bool CanRead => false;
+
+        public override bool CanSeek => false;
+
+        public override bool CanWrite => true;
+
+        public override long Length => throw new NotSupportedException();
+
+        public override long Position
+        {
+            get => throw new NotSupportedException();
+            set => throw new NotSupportedException();
+        }
+
+        public override void Write(byte[] buffer, int offset, int count) => throw new IOException("No space left on device.");
+
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            throw new IOException("No space left on device.");
+        }
+
+        public override void Flush()
+        {
+            // Nothing is buffered.
+        }
+
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+
+        public override void SetLength(long value) => throw new NotSupportedException();
+    }
+}

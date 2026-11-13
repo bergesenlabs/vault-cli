@@ -94,7 +94,9 @@ internal static class CliHarness
         string[] arguments,
         bool stdoutIsTerminal = false,
         CredentialStore? credentials = null,
-        IReadOnlyList<string>? secrets = null)
+        IReadOnlyList<string>? secrets = null,
+        Stream? stdin = null,
+        bool stdinIsTerminal = false)
     {
         using MemoryStream stdout = new();
         using StringWriter stderr = new();
@@ -111,7 +113,9 @@ internal static class CliHarness
             keyFiles ?? KeyFileSystem.Platform,
             credentials ?? CredentialStore.Platform,
             time ?? TimeProvider.System,
-            stdoutIsTerminal));
+            stdoutIsTerminal,
+            stdin,
+            stdinIsTerminal));
 
         CliRun run = new(exitCode, stdout.ToArray(), stderr.ToString());
         AssertContract(run, environment, secrets ?? []);

@@ -515,9 +515,10 @@ line ending, a line feed or a carriage return and line feed, which is what
 itself end in one is given with two. A value that is empty or only whitespace
 once that is removed, which the server would store as an empty value, stdin
 that is not UTF-8, and stdin that starts with a UTF-8 byte order mark, are
-refused with 100, and so is a `vault create` name or value, or a field name or
-title on the command line, holding half a surrogate pair, which would reach
-the server as a different character. A stdin that is a terminal is refused with 100 without being
+refused with 100, and so is a `vault create` name or value, a `vault set`
+field name, or a title on the command line, holding half a surrogate pair,
+which would reach the server as a different character. `vault unset` sends
+no field name, so one holding half a pair matches no stored field and is 106. A stdin that is a terminal is refused with 100 without being
 read, because a typed value would be echoed and an unattended run would wait
 for it. Ctrl+C or `SIGTERM` while stdin is being read exits 115. Windows
 PowerShell 5.1 sends every character outside ASCII down a pipe as `?` unless
@@ -639,8 +640,11 @@ line.
   run, shared by every request it makes. Vault asks for 60 seconds, so that is
   two waits. A 429 with no usable `Retry-After`, or one asking for more than is
   left, exits 109 at once rather than waiting, and the stderr line says which.
-  Ctrl+C during a wait exits 115. The CLI retries nothing else: not another
-  refusal, and not a connection that failed. Underneath, .NET's HTTP stack
+  Ctrl+C during a wait exits 115. Apart from a write's `412`, which `vault
+  set`, `vault unset`, and `vault delete` rebuild from a fresh read at most
+  twice (see "Writing"), the CLI retries nothing else: not another refusal,
+  and not a connection that failed. So one write sends at most three `PUT`s
+  or `DELETE`s, and each of those may itself be waited out on a 429. Underneath, .NET's HTTP stack
   does resend the request on a new connection by itself when a connection
   closes before any byte of a response, up to three more times on .NET 10,
   within the same attempt's 30 seconds. It goes to the same origin by the

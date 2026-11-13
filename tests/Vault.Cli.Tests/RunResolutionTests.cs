@@ -206,6 +206,18 @@ public sealed class RunResolutionTests
         Assert.Equal(Path.Combine(second, "dir-tool"), ChildCommand.ResolvePosix("dir-tool", $"{first}:{second}", work).Path);
         Assert.Equal(Path.Combine(work, "here"), ChildCommand.ResolvePosix("here", $"{first}::{second}", work).Path);
 
+        // A PATH entry through a linked directory and .. is resolved on disk,
+        // as execvp resolves it, not by cleaning the text.
+        string real = Folder(harness, Path.Combine("real", "sub"));
+        Executable(Touch(Folder(harness, Path.Combine("real", "bin")), "linked-tool"));
+        Directory.CreateSymbolicLink(Path.Combine(work, "link"), real);
+        Assert.Equal(
+            Path.Combine(harness.Folder, "real", "bin", "linked-tool"),
+            ChildCommand.ResolvePosix("linked-tool", Path.Combine(work, "link", "..", "bin"), work).Canonical);
+        Assert.Equal(
+            Path.Combine(harness.Folder, "real", "bin", "linked-tool"),
+            ChildCommand.ResolvePosix("linked-tool", Path.Combine("link", "..", "bin"), work).Canonical);
+
         // An execute bit for the group alone does not let the file's owner
         // run it, which mode bits read as "some x bit" would miss.
         string groupOnly = Touch(first, "group-tool");

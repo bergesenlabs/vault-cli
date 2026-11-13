@@ -191,8 +191,9 @@ internal static class InteractiveShell
             }
 
             int values = 0;
-            foreach (char flag in argument.AsSpan(1))
+            for (int position = 1; position < argument.Length; position++)
             {
+                char flag = argument[position];
                 if (argument[0] == '-' && flag is 'i' or 's')
                 {
                     return true;
@@ -201,6 +202,20 @@ internal static class InteractiveShell
                 command |= argument[0] == '-' && flag == 'c';
                 if (flag is 'o' or 'O' || (terminalOption && flag == 'T'))
                 {
+                    string glued = argument[(position + 1)..];
+                    if (glued.Length > 0)
+                    {
+                        // zsh, ksh93, and mksh read the rest of the cluster as
+                        // the option's name, so it is read as that and not
+                        // as more flags: a "c" in it is not -c.
+                        if (argument[0] == '-' && NamesInteractive(glued))
+                        {
+                            return true;
+                        }
+
+                        break;
+                    }
+
                     int value = index + 1 + values;
                     if (argument[0] == '-' && flag == 'o' && value < arguments.Count && NamesInteractive(arguments[value]))
                     {

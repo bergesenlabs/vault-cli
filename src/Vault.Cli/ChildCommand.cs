@@ -83,7 +83,11 @@ internal static partial class ChildCommand
         bool sawNotExecutable = false;
         foreach (string entry in (path ?? DefaultPosixPath).Split(':'))
         {
-            string directory = entry.Length == 0 ? workingDirectory : System.IO.Path.GetFullPath(entry, workingDirectory);
+            // Joined, not cleaned: realpath resolves the entry's own links
+            // and .. against the directories as they are, as execvp does.
+            string directory = entry.Length == 0
+                ? workingDirectory
+                : System.IO.Path.IsPathRooted(entry) ? entry : System.IO.Path.Join(workingDirectory, entry);
             string candidate = System.IO.Path.Join(directory, command);
             switch (PosixCandidate(candidate))
             {

@@ -25,6 +25,8 @@ internal sealed class CliInterrupt : IDisposable
 
     private ChildProcess? child;
 
+    private bool childStarted;
+
     public CancellationToken Token => source.Token;
 
     public bool IsRaised => source.IsCancellationRequested;
@@ -49,6 +51,13 @@ internal sealed class CliInterrupt : IDisposable
                     child.Forward(received);
                 }
 
+                return;
+            }
+
+            if (childStarted)
+            {
+                // A child has run, so the run's code is settled by it, or by
+                // 117 if the CLI killed it; a late signal changes neither.
                 return;
             }
 
@@ -79,13 +88,14 @@ internal sealed class CliInterrupt : IDisposable
             }
 
             child = start();
+            childStarted = true;
             return child;
         }
     }
 
     /// <summary>
     /// The child has exited and is about to be disposed, so no later signal
-    /// is passed to it.
+    /// is passed to it, and none cancels the run either.
     /// </summary>
     public void ChildExited()
     {

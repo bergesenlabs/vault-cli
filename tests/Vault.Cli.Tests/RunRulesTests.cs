@@ -212,6 +212,13 @@ public sealed class RunRulesTests
     [InlineData("zsh", "-o errexit x", false)]
     [InlineData("yash", "--stdin x", true)]
     [InlineData("yash", "-o stdin x", true)]
+    [InlineData("zsh", "-ocorrect", true)]
+    [InlineData("zsh", "-onoclobber", true)]
+    [InlineData("zsh", "-oSHINSTDIN -- x", true)]
+    [InlineData("zsh", "-oerrexit script.zsh", false)]
+    [InlineData("zsh", "-xoerrexit script.zsh", false)]
+    [InlineData("ksh", "-onoclobber", true)]
+    [InlineData("zsh", "-oInteractive -c true", true)]
     [InlineData("zsh", "--emulate sh", true)]
     [InlineData("zsh", "--emulate=sh", true)]
     [InlineData("zsh", "--emulate sh script.zsh", false)]
@@ -462,7 +469,8 @@ public sealed class RunRulesTests
     /// <summary>
     /// A signal before the start cancels the run and nothing starts; after
     /// the start it is passed to the child and the run is not cancelled;
-    /// after the child exited it is the run's again.
+    /// after the child exited it is neither, so a late signal cannot turn a
+    /// child's status, or a 117, into 115.
     /// </summary>
     [Fact]
     public void ASignalLandsOnOneSideOfTheStart()
@@ -487,7 +495,7 @@ public sealed class RunRulesTests
 
         after.ChildExited();
         after.Raise(PosixSignal.SIGTERM);
-        Assert.True(after.IsRaised);
+        Assert.False(after.IsRaised);
         Assert.Equal(2, child.Forwarded.Count);
     }
 

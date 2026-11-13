@@ -21,7 +21,8 @@ internal sealed record RestCall(
     byte[]? Body = null,
     string? IfMatch = null,
     string? IdempotencyKey = null,
-    Action? Answered = null)
+    Action? Answered = null,
+    IReadOnlyList<string>? Redact = null)
 {
     public static RestCall Get(Uri uri)
     {
@@ -273,13 +274,13 @@ internal static class RestRequest
                 RetryConditionHeaderValue? retryAfter = response.Headers.RetryAfter;
                 return new Attempt(
                     null,
-                    await RefusalAsync(response, status, code, token, linked.Token),
+                    await RefusalAsync(response, status, code, token, call.Redact, linked.Token),
                     retryAfter);
             }
 
             if (code != CliExitCode.Success)
             {
-                throw await RefusalAsync(response, status, code, token, linked.Token);
+                throw await RefusalAsync(response, status, code, token, call.Redact, linked.Token);
             }
 
             call.Answered?.Invoke();
@@ -423,6 +424,7 @@ internal static class RestRequest
         int status,
         CliExitCode code,
         string token,
+        IReadOnlyList<string>? redact,
         CancellationToken cancellationToken)
     {
         switch (code)
@@ -453,7 +455,7 @@ internal static class RestRequest
             // because VaultCli maps every failure under an interrupt to 115.
         }
 
-        return new CliFailure(code, ProblemReport.Describe(status, code, problem, token));
+        return new CliFailure(code, ProblemReport.Describe(status, code, problem, token, redact));
     }
 
     private static async Task<byte[]> ReadBodyAsync(

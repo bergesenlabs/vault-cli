@@ -527,7 +527,11 @@ the 30-second budget running out, a 5xx, an answer the CLI cannot read, or an
 interrupt, keeps its usual code and adds to the stderr line that the write
 may have been applied. Check with `vault get` or `vault list` before running
 a write again; a second `create` makes a second entry. A refusal by status,
-such as a `403`, a `409`, or the third `412`, means nothing was written. A
+such as a `403`, a `409`, or the third `412`, means nothing was written by
+that attempt. The one exception is .NET's own resend on a connection that
+closed before any response: if the attempt it replaced was applied, the resend
+can be refused with a `412`, and the run then reports what the fresh read
+shows, such as 106 from an `unset` whose field is already gone. A
 failure after the server answered the write with its success status, such as
 an answer whose body the CLI cannot read, or stdout failing as the result is
 written (117), says the write was applied.
@@ -549,7 +553,7 @@ code; a test holds the two tables to the same codes and meanings.
 | Code | Meaning | Raised by |
 | --- | --- | --- |
 | 0 | Success | every command |
-| 100 | Usage error: unknown command or option, malformed reference, conflicting options, no endpoint, or a malformed endpoint | every command, including a malformed `--limit`, an empty or over-long query, and a name reference whose title is over 200 characters; a write for stdin that is empty, over 64 KiB, not UTF-8, a terminal, or not the shape `vault create` reads |
+| 100 | Usage error: unknown command or option, malformed reference, conflicting options, no endpoint, or a malformed endpoint | every command, including a malformed `--limit`, an empty or over-long query, and a name reference whose title is over 200 characters; a write for stdin that is empty or only whitespace, over 64 KiB, not UTF-8, starts with a byte order mark, is a terminal, or is not the shape `vault create` reads, including a field named `Title` |
 | 101 | Credential failure: no source, more than one source, an empty source, a key file that fails its preconditions, or a credential-store entry that is missing, unreadable, or not a key | every command, before any request, including `--key-credential` and `VAULT_AGENT_KEY_CREDENTIAL` on a platform whose store this release does not read |
 | 102 | Transport failure: connection refused, DNS failure, TLS handshake or certificate failure, timeout | every command |
 | 103 | Transport policy refusal: a plaintext endpoint, or any redirect | every command, before any connection for `http://` |
@@ -591,7 +595,9 @@ The stderr line starts `vault: `, names the condition and the HTTP status, and
 then, when the server answered with a problem document, its `title`, `detail`,
 and `type`, and for an oversized limit its `maximumLimit` when that is a whole
 number. Nothing else from the response is repeated, nothing read from stdin
-is repeated, and no diagnostic repeats a value typed on the command line, because a secret pasted into the
+is repeated, and no diagnostic repeats a value typed on the command line: a
+write's refusal has every field name the write sent replaced with
+`[redacted]` wherever the server quoted it, as the key is, because a secret pasted into the
 wrong place would otherwise land in a CI log. Control and formatting
 characters in the server's text are replaced with `?`, so the line stays one
 line.

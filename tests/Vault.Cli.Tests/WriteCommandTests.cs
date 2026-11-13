@@ -1144,6 +1144,169 @@ public sealed class WriteCommandTests
             run.Stderr);
     }
 
+    /// <summary>
+    /// REST v1 names a field it refuses. A name the caller typed or piped may
+    /// be a secret pasted into the wrong place, so a refusal never repeats it,
+    /// whole or trimmed.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ARefusalNeverRepeatsAFieldNameTheWriteSent(bool create)
+    {
+        string name = "PASTED-BY-MISTAKE-" + new string('k', 110);
+        string detail = $"The field \\\"{name}\\\" is missing or not valid.";
+        Func<HttpResponseMessage> refusal = () =>
+        {
+            HttpResponseMessage response = new(HttpStatusCode.BadRequest)
+            {
+                Content = new StringContent(
+                    $$"""{"type":"https://vault.invalid/problems/invalid-request","title":"Invalid request","status":400,"detail":"{{detail}}"}""",
+                    Encoding.UTF8),
+            };
+            response.Content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue(WriteServer.ProblemMediaType);
+            return response;
+        };
+        WriteServer server = new WriteServer()
+            .On(HttpMethod.Get, EntryPath, WriteServer.Json(HttpStatusCode.OK, EntryBody(7)))
+            .On(HttpMethod.Put, EntryPath, refusal)
+            .On(HttpMethod.Post, EntriesPath, refusal);
+
+        CliRun run = create
+            ? await Run(
+                server,
+                $$"""{"fields":[{"name":"  {{name}} ","value":"x"}]}""",
+                "create", "--vault", Vault, "--template", "SecureNote", "--title", "T", "--stdin")
+            : await Run(server, Secret, "set", $"{Entry}/{name}", "--stdin");
+
+        Assert.Equal(111, run.ExitCode);
+        Assert.Contains("The field \"[redacted]", run.Stderr, StringComparison.Ordinal);
+        Assert.DoesNotContain("PASTED-BY-MISTAKE", run.Stderr, StringComparison.Ordinal);
+        Assert.DoesNotContain("kkkkkkkkkk", run.Stderr, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// A pipe hands stdin over in pieces; the read goes on to the end, so the
+    /// bound, the byte order mark, a character split across pieces, and the
+    /// line ending are judged on the whole.
+    /// </summary>
+    [Theory]
+    [InlineData(StdinInput.MaximumBytes, 0)]
+    [InlineData(StdinInput.MaximumBytes + 1, 100)]
+    public async Task StdinInPiecesIsBoundedOnTheWhole(int length, int expected)
+    {
+        WriteServer server = Revisions(EntryBody(7));
+
+        CliRun run = await CliHarness.RunAsync(
+            CliHarness.Environment(key),
+            _ => server,
+            null,
+            null,
+            null,
+            null,
+            ["set", $"{Entry}/Certificate", "--stdin"],
+            stdin: new ChunkedStdin(Encoding.ASCII.GetBytes(new string('c', length))));
+
+        Assert.Equal(expected, run.ExitCode);
+        if (expected == 0)
+        {
+            Assert.Contains($"\"value\":\"{new string('c', length)}\",", server.Requests[^1].Body, StringComparison.Ordinal);
+        }
+    }
+
+    [Fact]
+    public async Task StdinInPiecesKeepsASplitCharacterAndLosesTheLineEnding()
+    {
+        WriteServer server = Revisions(EntryBody(7));
+
+        CliRun run = await CliHarness.RunAsync(
+            CliHarness.Environment(key),
+            _ => server,
+            null,
+            null,
+            null,
+            null,
+            ["set", $"{Entry}/Password", "--stdin"],
+            stdin: new ChunkedStdin(Encoding.UTF8.GetBytes("caf\u00e9-\ud83d\udd11-value\r\n")));
+
+        Assert.Equal(0, run.ExitCode);
+        Assert.Contains("\"value\":\"caf\\u00E9-\\uD83D\\uDD11-value\",", server.Requests[^1].Body, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task StdinInPiecesThatStartsWithAByteOrderMarkIsRefused()
+    {
+        WriteServer server = Revisions(EntryBody(7));
+
+        CliRun run = await CliHarness.RunAsync(
+            CliHarness.Environment(key),
+            _ => server,
+            null,
+            null,
+            null,
+            null,
+            ["set", $"{Entry}/Password", "--stdin"],
+            stdin: new ChunkedStdin([0xEF, 0xBB, 0xBF, 0x61, 0x62]));
+
+        Assert.Equal(100, run.ExitCode);
+        Assert.Empty(server.Requests);
+    }
+
+    /// <summary>
+    /// A run without <c>--stdin</c> never opens stdin at all.
+    /// </summary>
+    [Theory]
+    [InlineData("get", $"{Entry}/Password")]
+    [InlineData("unset", $"{Entry}/Username")]
+    [InlineData("delete", Entry)]
+    [InlineData("create", "--vault", Vault, "--template", "SecureNote", "--title", "T")]
+    public async Task StdinIsNeverOpenedWithoutTheStdinOption(params string[] arguments)
+    {
+        WriteServer server = Revisions(EntryBody(7))
+            .On(HttpMethod.Delete, EntryPath, WriteServer.Empty(HttpStatusCode.NoContent))
+            .On(HttpMethod.Post, EntriesPath, WriteServer.Json(HttpStatusCode.Created, $$"""{"id":"{{NewEntry}}","version":1}"""))
+            .On(HttpMethod.Get, $"{EntryPath}/fields/Password", WriteServer.Json(HttpStatusCode.OK, """{"value":"v"}"""));
+        int opened = 0;
+
+        CliRun run = await CliHarness.RunAsync(
+            CliHarness.Environment(key),
+            _ => server,
+            null,
+            null,
+            null,
+            null,
+            arguments,
+            openStdin: () =>
+            {
+                opened++;
+                return new UnreadableStdin();
+            });
+
+        Assert.Equal(0, run.ExitCode);
+        Assert.Equal(0, opened);
+    }
+
+    /// <summary>
+    /// A stdout failure that is not an <see cref="IOException"/>, after an
+    /// applied write, still says the write was applied.
+    /// </summary>
+    [Fact]
+    public async Task AnyStdoutFailureAfterTheWriteSaysTheWriteWasApplied()
+    {
+        using CliInterrupt interrupt = new();
+        (int exitCode, string stderr) = await CliHarness.RunWithStdoutAsync(
+            CliHarness.Environment(key),
+            Created(),
+            new FailingStdout(new ObjectDisposedException("stdout")),
+            interrupt,
+            "create", "--vault", Vault, "--template", "SecureNote", "--title", "T");
+
+        Assert.Equal(117, exitCode);
+        Assert.Equal(
+            "vault: internal error (ObjectDisposedException); the server answered the write with its success status, so it was applied\n",
+            stderr);
+    }
+
     private static string Kept(string name, bool sensitive, string id)
     {
         return $$"""{"name":"{{name}}","value":null,"sensitive":{{(sensitive ? "true" : "false")}},"existingFieldId":"{{id}}"}""";
@@ -1282,7 +1445,48 @@ public sealed class WriteCommandTests
         public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
     }
 
-    private sealed class FailingStdout : Stream
+    /// <summary>A stdin that hands over at most a few bytes per read.</summary>
+    private sealed class ChunkedStdin(byte[] content) : Stream
+    {
+        private int position;
+
+        public override bool CanRead => true;
+
+        public override bool CanSeek => false;
+
+        public override bool CanWrite => false;
+
+        public override long Length => throw new NotSupportedException();
+
+        public override long Position
+        {
+            get => throw new NotSupportedException();
+            set => throw new NotSupportedException();
+        }
+
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            int count = Math.Min(Math.Min(buffer.Length, (position % 7) + 1), content.Length - position);
+            content.AsSpan(position, count).CopyTo(buffer.Span);
+            position += count;
+            return new ValueTask<int>(count);
+        }
+
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        public override void Flush()
+        {
+            // Nothing is buffered.
+        }
+
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+
+        public override void SetLength(long value) => throw new NotSupportedException();
+
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    }
+
+    private sealed class FailingStdout(Exception? failure = null) : Stream
     {
         public override bool CanRead => false;
 
@@ -1298,12 +1502,14 @@ public sealed class WriteCommandTests
             set => throw new NotSupportedException();
         }
 
-        public override void Write(byte[] buffer, int offset, int count) => throw new IOException("No space left on device.");
+        public override void Write(byte[] buffer, int offset, int count) => throw Failure();
 
         public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
         {
-            throw new IOException("No space left on device.");
+            throw Failure();
         }
+
+        private Exception Failure() => failure ?? new IOException("No space left on device.");
 
         public override void Flush()
         {

@@ -126,7 +126,8 @@ internal static class EntryWrites
             RestRequest.CreateUri(session.Origin),
             Created,
             JsonSerializer.SerializeToUtf8Bytes(request, CliJsonContext.Default.CreateRequestBody),
-            IdempotencyKey: Guid.NewGuid().ToString("D")));
+            IdempotencyKey: Guid.NewGuid().ToString("D"),
+            Redact: [.. request.Fields.Select(field => field.Name)]));
         return Written(answer);
     }
 
@@ -145,7 +146,7 @@ internal static class EntryWrites
     {
         ArgumentNullException.ThrowIfNull(reference);
         string name = reference.Field!;
-        return UpdateAsync(session, reference, entry =>
+        return UpdateAsync(session, reference, [name], entry =>
         {
             RevisionFieldBody? target = Target(entry, name);
             List<FieldRequestBody> fields = [];
@@ -180,7 +181,7 @@ internal static class EntryWrites
     {
         ArgumentNullException.ThrowIfNull(reference);
         string name = reference.Field!;
-        return UpdateAsync(session, reference, entry =>
+        return UpdateAsync(session, reference, [name], entry =>
         {
             RevisionFieldBody target = Target(entry, name)
                 ?? throw new CliFailure(
@@ -207,9 +208,14 @@ internal static class EntryWrites
         return string.Create(CultureInfo.InvariantCulture, $"{{\"id\":\"{entryId:D}\",\"parked\":true}}\n");
     }
 
+    /// <summary>
+    /// Reads, builds, and sends an update. <paramref name="redact"/> is the
+    /// field name the caller typed, which a refusal never repeats.
+    /// </summary>
     private static async Task<string> UpdateAsync(
         RestSession session,
         EntryReference reference,
+        IReadOnlyList<string> redact,
         Func<EntryRevisionBody, IReadOnlyList<FieldRequestBody>> build)
     {
         ArgumentNullException.ThrowIfNull(session);
@@ -222,7 +228,8 @@ internal static class EntryWrites
                 RestRequest.EntryUri(session.Origin, entryId),
                 Updated,
                 JsonSerializer.SerializeToUtf8Bytes(request, CliJsonContext.Default.UpdateRequestBody),
-                IfMatch: Version(entry)));
+                IfMatch: Version(entry),
+                Redact: redact));
         });
         return Written(answer);
     }

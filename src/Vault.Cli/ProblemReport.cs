@@ -46,12 +46,28 @@ internal static class ProblemReport
 
     private const string Redacted = "[redacted]";
 
+    /// <param name="redact">
+    /// Text the caller supplied that the server may quote back, such as the
+    /// field names a write sent, which REST v1 names when it refuses one.
+    /// Each is replaced like the token, because a field name typed or piped by
+    /// mistake may be a secret.
+    /// </param>
     public static string Describe(
         int status,
         CliExitCode code,
         ProblemBody? problem,
-        string token)
+        string token,
+        IReadOnlyList<string>? redact = null)
     {
+        string[] secrets =
+        [
+            token,
+            .. (redact ?? [])
+                .SelectMany(text => new[] { text, text.Trim() })
+                .Where(text => text.Length > 0)
+                .Distinct(StringComparer.Ordinal)
+                .OrderByDescending(text => text.Length),
+        ];
         string condition = code switch
         {
             CliExitCode.Forbidden => "the agent key does not hold the permission this needs",
@@ -65,9 +81,9 @@ internal static class ProblemReport
 
         StringBuilder line = new(condition);
         line.Append(CultureInfo.InvariantCulture, $" (HTTP {status})");
-        string? title = Clean(problem?.Title, token);
-        string? detail = Clean(problem?.Detail, token);
-        string? type = Clean(problem?.Type, token);
+        string? title = Clean(problem?.Title, secrets);
+        string? detail = Clean(problem?.Detail, secrets);
+        string? type = Clean(problem?.Type, secrets);
         if (title is not null)
         {
             line.Append(": ").Append(title);
@@ -119,14 +135,17 @@ internal static class ProblemReport
         }
     }
 
-    private static string? Clean(string? text, string token)
+    private static string? Clean(string? text, string[] secrets)
     {
         if (text is null)
         {
             return null;
         }
 
-        text = text.Replace(token, Redacted, StringComparison.Ordinal);
+        foreach (string secret in secrets)
+        {
+            text = text.Replace(secret, Redacted, StringComparison.Ordinal);
+        }
 
         StringBuilder cleaned = new(Math.Min(text.Length, MaximumMemberLength));
         foreach (char character in text)

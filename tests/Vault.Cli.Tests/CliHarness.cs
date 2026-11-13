@@ -96,7 +96,8 @@ internal static class CliHarness
         CredentialStore? credentials = null,
         IReadOnlyList<string>? secrets = null,
         Stream? stdin = null,
-        bool stdinIsTerminal = false)
+        bool stdinIsTerminal = false,
+        Func<Stream>? openStdin = null)
     {
         using MemoryStream stdout = new();
         using StringWriter stderr = new();
@@ -114,7 +115,7 @@ internal static class CliHarness
             credentials ?? CredentialStore.Platform,
             time ?? TimeProvider.System,
             stdoutIsTerminal,
-            stdin is null ? null : () => stdin,
+            openStdin ?? (stdin is null ? null : () => stdin),
             stdinIsTerminal));
 
         CliRun run = new(exitCode, stdout.ToArray(), stderr.ToString());

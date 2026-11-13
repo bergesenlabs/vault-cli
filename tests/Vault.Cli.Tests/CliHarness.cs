@@ -93,7 +93,8 @@ internal static class CliHarness
         TimeProvider? time,
         string[] arguments,
         bool stdoutIsTerminal = false,
-        CredentialStore? credentials = null)
+        CredentialStore? credentials = null,
+        IReadOnlyList<string>? secrets = null)
     {
         using MemoryStream stdout = new();
         using StringWriter stderr = new();
@@ -113,7 +114,7 @@ internal static class CliHarness
             stdoutIsTerminal));
 
         CliRun run = new(exitCode, stdout.ToArray(), stderr.ToString());
-        AssertContract(run, environment);
+        AssertContract(run, environment, secrets ?? []);
         return run;
     }
 
@@ -158,7 +159,8 @@ internal static class CliHarness
 
     private static void AssertContract(
         CliRun run,
-        IReadOnlyDictionary<string, string?> environment)
+        IReadOnlyDictionary<string, string?> environment,
+        IReadOnlyList<string> secrets)
     {
         if (run.ExitCode != 0)
         {
@@ -178,6 +180,18 @@ internal static class CliHarness
         {
             Assert.DoesNotContain(key, run.Stderr, StringComparison.Ordinal);
             Assert.DoesNotContain(key, run.StdoutText, StringComparison.Ordinal);
+        }
+
+        // A key that reached the CLI some other way, such as from a
+        // credential store, is held out of both streams too, whole and by
+        // either end, so a diagnostic that quotes part of it fails here.
+        foreach (string secret in secrets)
+        {
+            foreach (string part in new[] { secret, secret[..20], secret[^20..] })
+            {
+                Assert.DoesNotContain(part, run.Stderr, StringComparison.Ordinal);
+                Assert.DoesNotContain(part, run.StdoutText, StringComparison.Ordinal);
+            }
         }
     }
 }

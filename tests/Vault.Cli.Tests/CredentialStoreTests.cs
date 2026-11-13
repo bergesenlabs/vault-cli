@@ -20,11 +20,17 @@ public sealed partial class CredentialStoreTests
 {
     private const string Target = "vault.test/agent";
 
+    /// <summary><c>ERROR_NOT_FOUND</c>.</summary>
+    private const int NotFound = 1168;
+
     private const string MissingMessage = "names no generic credential in Windows Credential Manager";
 
     private const string UndecodableMessage = "is not UTF-16LE text, as cmdkey writes it";
 
     private const string ShapeMessage = "does not hold an agent key";
+
+    /// <summary>The key the failed-read blobs are made from, held out of every stream.</summary>
+    private static readonly string FailureKey = CliHarness.IssuedKey();
 
     private static readonly Dictionary<string, (StoredCredential Result, string Expected)> FailedReadsByName =
         FailedReadCases();
@@ -69,7 +75,7 @@ public sealed partial class CredentialStoreTests
 
     private static Dictionary<string, (StoredCredential Result, string Expected)> FailedReadCases()
     {
-        string issued = CliHarness.IssuedKey();
+        string issued = FailureKey;
         byte[] utf16 = Encoding.Unicode.GetBytes(issued);
         return new(StringComparer.Ordinal)
         {
@@ -125,6 +131,7 @@ public sealed partial class CredentialStoreTests
             if (blob is not null)
             {
                 Assert.All(blob, value => Assert.Equal(0, value));
+                Assert.DoesNotMatch($@"\b{blob.Length}\b", run.Stderr);
             }
         }
     }
@@ -188,6 +195,7 @@ public sealed partial class CredentialStoreTests
         CliRun run = await RunRefused(Sources(CliArguments.KeyCredentialOption, Target + "\0suffix"), store);
 
         Assert.Contains("holds a NUL character", run.Stderr, StringComparison.Ordinal);
+        Assert.DoesNotContain(Target, run.Stderr, StringComparison.Ordinal);
         Assert.Empty(store.Targets);
     }
 
@@ -426,7 +434,7 @@ public sealed partial class CredentialStoreTests
         return (environment, []);
     }
 
-    private static Task<CliRun> Run(
+    private Task<CliRun> Run(
         (Dictionary<string, string?> Environment, string[] Options) sources,
         StubHandler stub,
         CredentialStore store)
@@ -439,10 +447,11 @@ public sealed partial class CredentialStoreTests
             null,
             null,
             [.. CliHarness.Get(), .. sources.Options],
-            credentials: store);
+            credentials: store,
+            secrets: [key, FailureKey]);
     }
 
-    private static async Task<CliRun> RunRefused(
+    private async Task<CliRun> RunRefused(
         (Dictionary<string, string?> Environment, string[] Options) sources,
         CredentialStore store,
         int expected = 101)
@@ -462,7 +471,8 @@ public sealed partial class CredentialStoreTests
             null,
             null,
             [.. CliHarness.Get(), .. sources.Options],
-            credentials: store);
+            credentials: store,
+            secrets: [key, FailureKey]);
 
         Assert.Equal(expected, run.ExitCode);
         Assert.Empty(stub.Requests);
@@ -499,7 +509,10 @@ public sealed partial class CredentialStoreTests
 
     private static void DeleteGenericCredential(string target)
     {
-        _ = CredDelete(target, 1, 0);
+        bool deleted = CredDelete(target, 1, 0);
+        int error = Marshal.GetLastPInvokeError();
+        Assert.True(deleted || error == NotFound, $"CredDeleteW failed: {error}");
+        Assert.Equal(StoredCredentialStatus.Missing, CredentialStore.Platform.ReadGeneric(target).Status);
     }
 
     [LibraryImport("advapi32.dll", EntryPoint = "CredWriteW", SetLastError = true)]

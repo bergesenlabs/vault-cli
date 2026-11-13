@@ -11,9 +11,11 @@ namespace Vault.Cli;
 /// <remarks>
 /// <para>
 /// The line names the condition and the status, then the problem document's
-/// <c>title</c>, <c>detail</c>, and <c>type</c> when the body is one. Nothing
-/// else in the body is repeated: no extension member, no other text, and no
-/// header. REST v1 composes its problem text never to repeat a submitted value
+/// <c>title</c>, <c>detail</c>, and <c>type</c> when the body is one, and the
+/// <c>maximumLimit</c> extension of an oversized limit's refusal when it is a
+/// whole number, so a script can correct its limit without parsing the
+/// sentence. Nothing else in the body is repeated: no other extension member,
+/// no other text, and no header. REST v1 composes its problem text never to repeat a submitted value
 /// (<c>docs/rest-api-v1.md</c>, "Errors"), and the CLI adds nothing the
 /// server withheld.
 /// </para>
@@ -80,6 +82,12 @@ internal static class ProblemReport
             line.Append(" (").Append(type).Append(')');
         }
 
+        if (problem?.MaximumLimit is { ValueKind: JsonValueKind.Number } maximum
+            && maximum.TryGetInt32(out int maximumLimit))
+        {
+            line.Append(CultureInfo.InvariantCulture, $"; the most this endpoint returns is {maximumLimit} (maximumLimit)");
+        }
+
         return line.ToString();
     }
 
@@ -139,7 +147,11 @@ internal static class ProblemReport
         return result.Length == 0 ? null : result;
     }
 
-    private static bool IsSafe(char character)
+    /// <summary>
+    /// Whether <paramref name="character"/> can reach a terminal as itself:
+    /// not a control, formatting, separator, private-use, or unassigned one.
+    /// </summary>
+    public static bool IsSafe(char character)
     {
         return CharUnicodeInfo.GetUnicodeCategory(character) switch
         {

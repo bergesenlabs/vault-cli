@@ -20,16 +20,23 @@ one line to stderr, and exits with a code from the table below. It never exits
 The one thing it cannot promise is about stdout itself failing while the value
 is being written, which "Exit codes" describes.
 
+```sh
+vault vaults                                   # what the key can see
+vault list --vault Personal --complete         # every entry, or exit 112
+vault search github --vault Personal           # entries matching a query
+DB_PASSWORD="$(vault get 'Personal/Work/Prod DB/Password')"   # an entry by name
+```
+
 ## What this release does
 
-This release has one command, `vault get`, and reads an entry by its
-identifier. It takes its key from the environment or from a key file, reaches
+This release has four commands. `vault get` reads one field, or one TOTP code,
+of an entry named by its identifier or by its vault and title. `vault vaults`,
+`vault list`, and `vault search` show what a key can reach without disclosing
+any secret. It takes its key from the environment or from a key file, reaches
 Vault directly or through an HTTPS proxy, and waits out a rate limit within a
 fixed budget. Each of the following arrives in a later release, and until then
 is refused or absent rather than half there:
 
-- an entry named by vault and title rather than by id, `vault list`,
-  `vault search`, and `vault vaults` (#254);
 - `vault run`, which places values in a child process's environment (#256),
   with CI masking and delivery on stdin (#511);
 - release binaries (#270).
@@ -162,13 +169,17 @@ vault get <reference> [--totp] [--newline] [--url <https-url>] [--key-file <path
   surrounding spaces.
 - `vault get <entry-id> --totp` prints the entry's current TOTP code, and
   nothing else. An entry with no TOTP seed is absent, 106.
+- `vault get <vault>/[<collection>/]<title>/<field>`, and the same without
+  the field part with `--totp`, first resolves the name to one entry, as
+  "Name references" describes, and then makes the same one read.
 - `--newline` adds one line feed after the value. Without it the value is
   written exactly, byte for byte, with no newline added; a value that itself
   ends in a newline keeps it.
 
 Options may come before or after the command. `--` ends the options, for a
-reference that starts with `-`. An unknown command or option, an option given
-twice, and a missing or extra argument are usage errors, 100.
+reference that starts with `-`. An unknown command or option, an option the
+command does not take, an option given twice, and a missing or extra argument
+are usage errors, 100.
 
 The value is written only once the whole response has been read and parsed, so
 a connection that fails part way through leaves nothing on stdout. A field
@@ -212,9 +223,8 @@ as a path segment, because the server's host removes dot segments before
 routing, so the CLI sends it with one leading space, `%20.` or `%20..`, which
 the server's match ignores as it ignores the spaces around any field name.
 
-**Name references are specified here and not yet resolved.** This release
-parses them fully and refuses them with 100, saying name references are not
-supported yet; #254 resolves them without changing the grammar.
+A name reference is resolved to one entry before anything is read; "Name
+references" below says how.
 
 Each of these parses as shown. A test reads this table, so it is kept true.
 
@@ -252,6 +262,127 @@ The `3f2a8c1e-.../GitHub` row with `--totp` is the one to notice: without
 reference to the title `GitHub` in a vault with that name. Adding `--totp` to a
 working id reference means dropping its field part.
 
+## Name references
+
+`vault get Personal/Work/Prod DB/Password` names the entry titled `Prod DB` in
+the collection `Work` of the vault `Personal`; `Personal/Prod DB/Password`
+names one at the top of `Personal`, in no collection. The CLI resolves the name
+to one entry, then reads its field exactly as the id form would:
+
+1. The vault, and the collection when there is one, are looked up by name in
+   `GET /api/v1/vaults`. In a reference they are always names, even when they
+   look like an id.
+2. The title is searched for with `GET /api/v1/entries/search`, in that vault
+   or collection, at the search maximum of 100.
+3. Search compares text after NFKC normalization and lowercasing, and matches
+   any standard field, not only the title. So a hit is a candidate only when
+   it sits exactly where the reference places it, in the collection or at the
+   top of the vault, and its title equals the reference's after the same
+   normalization.
+4. Each candidate's stored title is read from a redacted
+   `GET /api/v1/entries/{id}`, with no `reveal`, and only an entry whose stored
+   title equals the reference's exactly, character for character, remains.
+
+Exactly one remaining entry is the one read. None is absent, 106, and more
+than one is ambiguous, 107, with the number of candidates and nothing about
+them. Two entries whose titles differ only by case, `Prod DB` and `prod db`,
+are both candidates after step 3, because search folds case; step 4 keeps only
+the one the reference spells. Two entries with the same title in the same place
+are ambiguous: use the id form for either. There is never a substring, prefix,
+or case-folded fallback once the exact comparison finds nothing.
+
+**A truncated search fails resolution, 112,** even when exactly one exact match
+is among the hits, because the entry it did not reach could be the one named,
+or a second with the same title. Qualify the reference with a collection, or
+use the id form. A title longer than 200 characters, once surrounding spaces
+are set aside, is refused with 100 before any request: search answers a longer
+query with an empty result rather than a refusal, and that would read as
+absent.
+
+Every resolution starts again from what the key can reach at that moment;
+nothing is cached between runs.
+
+## `vault vaults`, `vault list`, and `vault search`
+
+```text
+vault vaults [--json | --table] [--url <https-url>] [--key-file <path>]
+vault list --vault <vault> [--collection <collection>] [--limit <n>] [--complete] [--json | --table] ...
+vault search <query> [--vault <vault>] [--collection <collection>] [--limit <n>] [--complete] [--json | --table] ...
+```
+
+- `vault vaults` writes the vaults and collections the key may see, from
+  `GET /api/v1/vaults`. The server bounds it by the account's vault quota, so
+  it has no limit and is never truncated.
+- `vault list` writes the entries in a vault, or in one of its collections,
+  from `GET /api/v1/entries`. Without `--vault` the request is still sent, and
+  the server's `vault-id-required` refusal is reported, 111; the CLI invents no
+  default vault.
+- `vault search <query>` writes the entries whose standard fields match the
+  query, from `GET /api/v1/entries/search`, in the whole reach of the key or in
+  one vault or collection. The query travels as a query parameter, escaped,
+  never in the path, and is never repeated in a diagnostic. An empty query, or
+  one longer than 200 characters once trimmed, is refused with 100 before any
+  request, because the server would answer either with an empty result.
+
+`--vault` and `--collection` take an id, used as it is, or a name, looked up in
+`GET /api/v1/vaults` by exact, case-sensitive equality. A collection name is
+looked for in the vault `--vault` names, or in every vault the key can see when
+there is none. A name that matches nothing is absent, 106, and one that matches
+several is ambiguous, 107, either way before any further request. A vault or
+collection whose name has the form of an id can only be given by its id.
+
+**Nothing here discloses a secret.** No request carries `reveal`, and the
+server reads no sensitive value to answer any of them. Listing, searching, and
+a redacted entry read write no row in the owner's activity history, whether a
+person or an agent does them (Vault's `docs/audit.md`), so they do not appear
+there.
+
+### Output
+
+On a terminal the result is a table for a person; otherwise, such as in a pipe,
+a redirect, or a `$(...)` capture, it is JSON. `--json` and `--table` choose one
+regardless, and cannot be combined.
+
+The JSON is one line ending in a line feed, with exactly these members and no
+others. A member the server adds is not passed on, and nothing is computed: no
+count, no total, no "has more". Times are written as the server sent them.
+
+```text
+vault vaults   {"items":[{"id","name","createdAtUtc","updatedAtUtc",
+                 "collections":[{"id","vaultId","name","createdAtUtc","updatedAtUtc"}]}]}
+vault list     {"items":[{"id","vaultId","collectionId","template","title","version",
+                 "createdAtUtc","updatedAtUtc"}],"limit","truncated"}
+vault search   {"items":[{"id","vaultId","collectionId","template","title"}],"limit","truncated"}
+```
+
+`collectionId` is `null` for an entry at the top of its vault. A search hit's
+`title` is the server's search label, which is the stored title after NFKC
+normalization and lowercasing, not its stored spelling; `vault list` gives the
+stored one. The table shows the id, the template, and the title of each entry,
+or the id, kind, and name of each vault and collection, with any control or
+formatting character in a name replaced by `?`.
+
+### Truncation and `--complete`
+
+`limit` is a ceiling, not a page: there is no second page to ask for, and the
+CLI never asks again, whether for more or with a larger limit. When the server
+cut a result off at the limit, `truncated` is `true`, and for a scoped key that
+means cut off within the key's own reach. Without `--complete` a truncated
+result is still written and exits 0, with `truncated` in the JSON and a last
+line in the table that starts `truncated:` and names the limit. With
+`--complete` it exits 112 instead, with nothing on stdout and the limit named on
+stderr. To see the rest, narrow the query or raise `--limit`.
+
+`--limit` is sent as given. A limit above the endpoint's maximum is refused by
+the server, not quietly reduced, and the CLI reports the refusal with its
+`maximumLimit` and exits 111 after that one request. A limit below 1 reaches the
+server too, and its `limit-invalid` refusal is 111. Only text that is not a
+whole number is refused before sending, with 100.
+
+A `404`, such as a vault outside the key's scope, is absent, 106, with nothing
+on stdout. A result the key may see that holds nothing is written as an empty
+list and exits 0; the exit code alone tells the two apart.
+
 ## Exit codes
 
 The codes are a published interface: a number never changes meaning once
@@ -268,33 +399,36 @@ code; a test holds the two tables to the same codes and meanings.
 
 | Code | Meaning | Raised by |
 | --- | --- | --- |
-| 0 | Success | `vault get` |
-| 100 | Usage error: unknown command or option, malformed reference, conflicting options, no endpoint, or a malformed endpoint | `vault get`, and a name reference until #254 |
-| 101 | Credential failure: no source, more than one source, an empty source, or a key file that fails its preconditions | `vault get`, before any request |
-| 102 | Transport failure: connection refused, DNS failure, TLS handshake or certificate failure, timeout | `vault get` |
-| 103 | Transport policy refusal: a plaintext endpoint, or any redirect | `vault get`, before any connection for `http://` |
-| 104 | Authentication failure: the server answered 401 | `vault get` |
-| 105 | Forbidden: the server answered 403 | `vault get` |
-| 106 | Absent: the server answered 404, or a reference matched no entry or no field | `vault get`, which also raises it for a field that holds no value |
-| 107 | Ambiguous: a reference or a container name matched more than one candidate | nothing yet: name references, #254 |
-| 108 | Conflict or precondition: the server answered 409, 412, or 428 | nothing a read can raise: REST answers these only to writes, and `vault get` maps them only in case |
-| 109 | Rate limited: the server answered 429 after the retry cap | `vault get`, once a 429 cannot be waited out within the budget under "Transport" |
-| 110 | Server or protocol failure: 5xx, a 1xx or success status the endpoint does not document, or a response the CLI cannot parse | `vault get` |
-| 111 | Request refused: any other 4xx, including an oversized limit | `vault get`, such as the 400 for `--totp` when an entry's stored seed cannot produce a code |
-| 112 | Incomplete: the server marked a result truncated where a complete one was required | nothing yet: `vault list` and `vault search`, #254 |
+| 0 | Success | every command |
+| 100 | Usage error: unknown command or option, malformed reference, conflicting options, no endpoint, or a malformed endpoint | every command, including a malformed `--limit`, an empty or over-long query, and a name reference whose title is over 200 characters |
+| 101 | Credential failure: no source, more than one source, an empty source, or a key file that fails its preconditions | every command, before any request |
+| 102 | Transport failure: connection refused, DNS failure, TLS handshake or certificate failure, timeout | every command |
+| 103 | Transport policy refusal: a plaintext endpoint, or any redirect | every command, before any connection for `http://` |
+| 104 | Authentication failure: the server answered 401 | every command |
+| 105 | Forbidden: the server answered 403 | every command |
+| 106 | Absent: the server answered 404, or a reference matched no entry or no field | every command; `vault get` also for a field that holds no value and a name reference that matches no entry; `vault list` and `vault search` for a `--vault` or `--collection` name that matches nothing |
+| 107 | Ambiguous: a reference or a container name matched more than one candidate | `vault get` for a name reference that matches more than one entry, and every command whose vault or collection name matches more than one |
+| 108 | Conflict or precondition: the server answered 409, 412, or 428 | nothing a read can raise: REST answers these only to writes, and the CLI maps them only in case |
+| 109 | Rate limited: the server answered 429 after the retry cap | every command, once a 429 cannot be waited out within the budget under "Transport" |
+| 110 | Server or protocol failure: 5xx, a 1xx or success status the endpoint does not document, or a response the CLI cannot parse | every command |
+| 111 | Request refused: any other 4xx, including an oversized limit | every command, such as the 400 for `--totp` when an entry's stored seed cannot produce a code, an oversized or invalid `--limit`, and `vault list` without `--vault` |
+| 112 | Incomplete: the server marked a result truncated where a complete one was required | `vault list` and `vault search` with `--complete`, and `vault get` when the search that resolves a name reference was truncated |
 | 113 | Interactive shell refused as the target | nothing yet: `vault run`, #256 |
 | 114 | Child could not be started: not found or not executable | nothing yet: `vault run`, #256 |
-| 115 | Interrupted before any child was started | `vault get`, on Ctrl+C or `SIGTERM` before the value is written |
+| 115 | Interrupted before any child was started | every command, on Ctrl+C or `SIGTERM` before anything is written |
 | 116 | Delivery to the child failed after it started; the child is terminated | nothing yet: `vault run`, #256 |
-| 117 | Internal error in the CLI; a started child is terminated | `vault get`, including a write error on stdout part way through the value |
+| 117 | Internal error in the CLI; a started child is terminated | every command, including a write error on stdout part way through the output |
 | 118 to 124 | Reserved: never raised by this release, and kept for new conditions | nothing yet |
 | 125 | The child ran and exited with a status from 100 to 125 | nothing yet: `vault run`, #256 |
 
 The checks run in a fixed order, and the first that fails decides the code:
-the command line and the reference (100), the endpoint (100, then 103 for
-`http://`), the proxy (100), the credential (101), then the request. So the key
-is read only once the endpoint it would go to is known to be HTTPS and the
-route to it is settled.
+the command line, and the reference or the query (100), the endpoint (100,
+then 103 for `http://`), the proxy (100), the credential (101), then the
+requests. So the key is read only once the endpoint it would go to is known to
+be HTTPS and the route to it is settled. A command that makes more than one
+request, a name lookup before a listing or a name resolution before a field
+read, stops at the first that fails, and the rate-limit budget is shared by all
+of them.
 
 A revoked, expired, unknown, or emptied-grant key all exit 104 with the same
 message, because the server answers them identically and the CLI adds nothing
@@ -305,7 +439,8 @@ miss and a missing entry alike on purpose.
 
 The stderr line starts `vault: `, names the condition and the HTTP status, and
 then, when the server answered with a problem document, its `title`, `detail`,
-and `type`. Nothing else from the response is repeated, and no diagnostic
+and `type`, and for an oversized limit its `maximumLimit` when that is a whole
+number. Nothing else from the response is repeated, and no diagnostic
 repeats a value typed on the command line, because a secret pasted into the
 wrong place would otherwise land in a CI log. Control and formatting
 characters in the server's text are replaced with `?`, so the line stays one
@@ -371,12 +506,18 @@ line.
 ## What it never does
 
 - Accept a key or a secret on the command line.
-- Write to disk: no cache of a key, a response, or an identifier, no temporary
-  file, no log, no terminal title. It never writes, creates, or changes the
+- Write to disk: no cache of a key, a response, a resolved name, or an
+  identifier, no temporary file, no log, no terminal title. It never writes, creates, or changes the
   permissions of a key file.
 - Put a key, a value, or a response body on stderr.
 - Exit 0 without writing a value, or start writing one before the whole
-  response has been read and parsed.
+  response has been read and parsed. A listing is written only once every
+  request it needed has been answered.
+- Ask for a second page, raise a limit, or lower one: a truncated result is
+  reported as truncated, and an oversized limit as refused.
 - Send the `Authorization` header before the endpoint and the key have both
   been checked, or to any origin but the configured one.
-- Ask for `reveal=true`. It reads one field, or one TOTP code, per call.
+- Ask for `reveal=true`. It reads one field, or one TOTP code, per call, and
+  nothing else it reads holds a secret: a name reference is resolved through
+  the container listing, a search, and redacted entry reads, from which it
+  takes only the title.

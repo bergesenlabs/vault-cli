@@ -44,7 +44,7 @@ public sealed class ProcessTests
             ("refused", 102, Environment(key, $"https://127.0.0.1:{QuietListener.ClosedPort()}"), ["get", reference]),
             ("untrusted", 102, Environment(key, untrusted.Origin), ["get", reference]),
             ("malformed", 100, Environment(key, CliHarness.Origin), ["get", "not-a-reference"]),
-            ("name form", 100, Environment(key, CliHarness.Origin), ["get", "Personal/GitHub/Password"]),
+            ("over-long title", 100, Environment(key, CliHarness.Origin), ["get", $"Personal/{new string('t', 201)}/Password"]),
         ];
 
         foreach ((string name, int expected, Dictionary<string, string> environment, string[] arguments) in cases)
@@ -165,6 +165,34 @@ public sealed class ProcessTests
         {
             Assert.Equal(102, run.ExitCode);
         }
+    }
+
+    /// <summary>
+    /// The real process, whose stdout is a pipe, writes a listing as JSON
+    /// without being asked, because the choice is made from the process's own
+    /// stdout. Linux only, where the origin can be made trusted.
+    /// </summary>
+    [LinuxFact]
+    public async Task ARedirectedListingIsJson()
+    {
+        string key = CliHarness.IssuedKey();
+        using X509Certificate2 certificate = TestCertificates.CreateServerCertificate();
+        await using TlsServer origin = new(certificate, _ => TlsServer.Json("{\"items\":[]}"));
+        using TemporaryDirectory files = new();
+        string pem = Path.Combine(files.Path, "anchor.pem");
+        await File.WriteAllTextAsync(pem, TestCertificates.Pem(certificate));
+        Dictionary<string, string> environment = new(StringComparer.Ordinal)
+        {
+            [CliEndpoint.Variable] = origin.Origin,
+            [CliCredential.KeyVariable] = key,
+            ["SSL_CERT_FILE"] = pem,
+            ["SSL_CERT_DIR"] = files.Path,
+        };
+
+        ProcessRun run = await ProcessRun.StartAsync(environment, ["vaults"]);
+
+        Assert.True(run.ExitCode == 0, run.Stderr);
+        Assert.Equal("{\"items\":[]}\n"u8.ToArray(), run.Stdout);
     }
 
     /// <summary>

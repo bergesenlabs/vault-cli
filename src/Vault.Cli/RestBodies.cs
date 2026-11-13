@@ -37,6 +37,15 @@ internal sealed class ProblemBody
 
     [JsonPropertyName("detail")]
     public string? Detail { get; init; }
+
+    /// <summary>
+    /// The extension a <c>limit-too-large</c> refusal carries. It is read as
+    /// whatever JSON arrived, so a member of another type costs only this
+    /// number and not the rest of the problem, and it is reported only when it
+    /// is a whole number.
+    /// </summary>
+    [JsonPropertyName("maximumLimit")]
+    public JsonElement? MaximumLimit { get; init; }
 }
 
 /// <summary>
@@ -45,10 +54,22 @@ internal sealed class ProblemBody
 /// rather than resolved to whichever copy came last, so a body that says two
 /// things is not read as either.
 /// </summary>
-[JsonSourceGenerationOptions(AllowDuplicateProperties = false)]
+/// <remarks>
+/// Nullable annotations are respected, so a discovery member the contract
+/// never leaves null, such as a title, that arrives null is a response the
+/// CLI cannot parse, 110, rather than a hole in the output. The discovery
+/// shapes are also what the CLI writes, so its JSON carries exactly the
+/// members declared in <c>DiscoveryBodies.cs</c>, whatever else the server
+/// adds.
+/// </remarks>
+[JsonSourceGenerationOptions(AllowDuplicateProperties = false, RespectNullableAnnotations = true)]
 [JsonSerializable(typeof(FieldValueBody))]
 [JsonSerializable(typeof(TotpCodeBody))]
 [JsonSerializable(typeof(ProblemBody))]
+[JsonSerializable(typeof(VaultListBody))]
+[JsonSerializable(typeof(BoundedBody<EntrySummaryBody>))]
+[JsonSerializable(typeof(BoundedBody<EntryHitBody>))]
+[JsonSerializable(typeof(EntryDetailBody))]
 internal sealed partial class CliJsonContext : JsonSerializerContext;
 
 /// <summary>
@@ -82,6 +103,19 @@ internal static class RestBodies
         return string.IsNullOrEmpty(code)
             ? throw new CliFailure(CliExitCode.ServerOrProtocol, Unparsable)
             : code;
+    }
+
+    /// <summary>
+    /// A discovery body, or 110 when it is not one: malformed JSON, a member
+    /// missing, or null where the contract always has a value.
+    /// </summary>
+    public static T Parse<T>(byte[] body, JsonTypeInfo<T> type)
+        where T : class, IDiscoveryBody
+    {
+        T? parsed = Read(body, type);
+        return parsed is not null && parsed.IsComplete()
+            ? parsed
+            : throw new CliFailure(CliExitCode.ServerOrProtocol, Unparsable);
     }
 
     private static T? Read<T>(byte[] body, JsonTypeInfo<T> type)

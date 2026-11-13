@@ -14,7 +14,8 @@ public sealed class ConfigurationTests
         ["get"],
         ["fetch", "x/y"],
         ["GET", $"{CliHarness.EntryId:D}/Password"],
-        ["list"],
+        ["lists"],
+        ["vault", "get"],
         ["get", $"{CliHarness.EntryId:D}/Password", "extra"],
         ["get", $"{CliHarness.EntryId:D}/Password", "--key", "value"],
         ["get", $"{CliHarness.EntryId:D}/Password", "--token=value"],
@@ -45,7 +46,7 @@ public sealed class ConfigurationTests
 
         Assert.Equal(100, run.ExitCode);
         Assert.Empty(stub.Requests);
-        Assert.Contains("usage: vault get", run.Stderr, StringComparison.Ordinal);
+        Assert.Contains("usage: vault ", run.Stderr, StringComparison.Ordinal);
     }
 
     /// <summary>

@@ -1,0 +1,69 @@
+---
+name: pr-ready
+description: Take a vault-cli branch from "code written" to "merged" - a focused dotnet test run, one push, the two CI jobs on the bergesen-big Linux runner, and a merge commit. Use when finishing an issue or PR in bergesenlabs/vault-cli, or when asked to validate, ready, or merge a branch here.
+---
+
+# Getting a vault-cli branch merged
+
+What is scarce here is the self-hosted runner pool on bergesen-big, shared with every other private repository in the bergesenlabs org: each push to a pull request runs two jobs on it. The suite itself is small and fast (about 10 seconds), so the cost is the queue, not the tests.
+
+Follow the phase order in mypilot's `pr-ready` skill, and `ci-cd` for the pipeline half of its review gate. This file supplies the commands and the policy; it does not restate the order.
+
+## Phase 1 - Validate locally
+
+`global.json` pins the SDK with no roll-forward (README, "Building"). If the pinned SDK is not installed, run `dotnet build` and `dotnet test` from a directory outside the repository (for example the scratchpad) with the project path as the argument: the SDK is chosen from the working directory's `global.json`, so a newer SDK builds it. That restore rewrites `src/Vault.Cli/packages.lock.json` for the newer SDK; restore it with `git checkout -- src/Vault.Cli/packages.lock.json` before committing. `dotnet format` reads the repository's pin regardless; to run it, change the version in `global.json` temporarily and restore the file before committing. Never commit a moved pin unless the change is the SDK move itself.
+
+Focused run, from the repository root with the pinned SDK:
+
+    dotnet test tests/Vault.Cli.Tests --configuration Release --filter "FullyQualifiedName~<TestClass>"
+
+Build and format:
+
+    dotnet build --configuration Release
+    dotnet format --verify-no-changes
+
+- There is no affected-tests selector; CI runs the one test project whole.
+- The test project is the fast unit tier and takes seconds, so running it whole once before pushing is fine; it is not a "whole suite" in the costly sense.
+- **Never run at all:** nothing destructive exists here. Do not regenerate the lock file except with an SDK move (README).
+
+## Phase 2 - The review gate
+
+### Independent review
+
+Changes to the transport, the credential, the exit codes, or anything that reads or prints a value are tier (c): use the `fresh-review` agent. A change to the exit-code rules or the transport is also a change to ADR 0015 in bergesenlabs/vault and needs a dated note there (CLAUDE.md).
+
+### The pipeline
+
+Org runners `linux-1` (`[self-hosted, bergesen-big, Linux]`), started with bergesen-big. One push occupies the runner for a few minutes.
+
+- Check names: `restore, audit, format, build, test` and `CodeQL`, from the workflow `Pull Request Validation`. Each is one job, no matrix. The first enforces the 85% line-coverage floor; the second fails on any CodeQL `security-extended` finding.
+- Wait with `gh run watch <run-id> -R bergesenlabs/vault-cli --exit-status` in the background.
+- Known flakes: none recorded.
+- `LinuxFact` tests (key-file modes, process signals, a redirected-stdout process run) are skipped on Windows and run only in CI.
+
+### The deployed environment
+
+None. The CLI is not deployed; release binaries are a later story.
+
+## Phase 3 - Merge
+
+**Autonomous merge is authorized here, as in every repository the user owns.** No extra gate beyond green CI for the head commit and the review the tier requires.
+
+- Merge style: merge commit (`gh pr merge <n> --merge --delete-branch`), with the PR body carrying the reasoning.
+- Remove the task worktree after the merge; leave `C:\src\vault-cli` on `main`.
+
+## Phase 4 - Where the decision goes
+
+A decision about transport, credentials, exit codes, or distribution goes in ADR 0015 in bergesenlabs/vault as a dated note. The durable user-facing half goes in `docs/cli.md`, which tests hold to the code (the exit-code table and the reference examples). Otherwise, one comment on the story's issue at merge.
+
+## Test cost tiers
+
+None yet beyond the one fast test project; there are no integration or smoke categories. A story's smoke criterion against a locally started `Vault.Web` has no mechanism here and is run, or reported as not run, by hand.
+
+## What runs when
+
+- Per commit, locally: the focused test class, the build.
+- Per pull request, in CI: both jobs above.
+- At merge: the same workflow on `main`.
+- On a schedule: Dependabot for NuGet and actions (`.github/dependabot.yml`).
+- On demand only: `workflow_dispatch` of `Pull Request Validation`.

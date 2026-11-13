@@ -201,6 +201,28 @@ public sealed class GetCommandTests
     }
 
     /// <summary>
+    /// 409, 412, and 428 are mapped by the status alone, so a read answered
+    /// with one exits 108 or 118 although Vault answers them only to writes,
+    /// and its line claims no write and no earlier read.
+    /// </summary>
+    [Theory]
+    [InlineData(HttpStatusCode.Conflict, 108)]
+    [InlineData(HttpStatusCode.PreconditionFailed, 118)]
+    [InlineData(HttpStatusCode.PreconditionRequired, 108)]
+    public async Task AReadAnsweredWithAWriteOnlyStatusSaysNothingAboutAWrite(HttpStatusCode status, int expected)
+    {
+        StubHandler stub = StubHandler.Answer(status, "{}", "application/problem+json");
+
+        CliRun run = await CliHarness.RunAsync(CliHarness.Environment(CliHarness.IssuedKey()), stub, CliHarness.Get());
+
+        Assert.Equal(expected, run.ExitCode);
+        Assert.Single(stub.Requests);
+        Assert.Contains("precondition", run.Stderr, StringComparison.Ordinal);
+        Assert.DoesNotContain("write", run.Stderr, StringComparison.Ordinal);
+        Assert.DoesNotContain("after it was read", run.Stderr, StringComparison.Ordinal);
+    }
+
+    /// <summary>
     /// A field named <c>.</c> or <c>..</c> is asked for by that name, and
     /// travels padded with one leading space, because the bare segment would
     /// be removed by the server's host before routing. A name that merely

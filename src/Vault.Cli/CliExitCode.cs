@@ -40,7 +40,10 @@ internal enum CliExitCode
     /// <summary>A reference or container name matched more than one candidate (#254).</summary>
     Ambiguous = 107,
 
-    /// <summary>The server answered 409 or 428. A read cannot raise it.</summary>
+    /// <summary>
+    /// The server answered 409 or 428, mapped by the status alone on every
+    /// request; Vault answers them only to writes.
+    /// </summary>
     Conflict = 108,
 
     /// <summary>The server answered 429.</summary>
@@ -71,9 +74,12 @@ internal enum CliExitCode
     Internal = 117,
 
     /// <summary>
-    /// The server answered 412: the entry changed between the read a write
-    /// was built from and the write, on every attempt (vault-cli#12). REST v1
-    /// answers 412 only to a write.
+    /// The server answered 412, mapped by the status alone on every request
+    /// and sent once unless the command retries it. Vault answers 412 only to
+    /// a write that sent <c>If-Match</c>, and <c>vault set</c>,
+    /// <c>vault unset</c>, and <c>vault delete</c> retry it from a fresh read
+    /// up to three tries, so from them it means the entry changed between the
+    /// read and the write every time (vault-cli#12).
     /// </summary>
     VersionConflict = 118,
 

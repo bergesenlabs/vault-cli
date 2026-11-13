@@ -56,12 +56,20 @@ internal static class ProblemReport
     /// length cap, so a long one is matched whole. A field name typed or
     /// piped by mistake may be a secret.
     /// </param>
+    /// <param name="request">
+    /// What the refused request was, which words a 412: only a write that
+    /// sent <c>If-Match</c> can say the entry changed after it was read, and
+    /// only a write can say the write was refused. A 412 is mapped by its
+    /// status alone, so a read or a create answered with one is reported
+    /// without either claim.
+    /// </param>
     public static string Describe(
         int status,
         CliExitCode code,
         ProblemBody? problem,
         string token,
-        IReadOnlyList<string>? redact = null)
+        IReadOnlyList<string>? redact = null,
+        RefusedRequest request = RefusedRequest.Read)
     {
         (string Find, string Replace)[] secrets =
         [
@@ -78,7 +86,12 @@ internal static class ProblemReport
             CliExitCode.Forbidden => "the agent key does not hold the permission this needs",
             CliExitCode.Absent => "not found, or outside what the agent key can reach",
             CliExitCode.Conflict => "the server reported a conflict or an unmet precondition",
-            CliExitCode.VersionConflict => "the entry changed after it was read, so the write was refused",
+            CliExitCode.VersionConflict => request switch
+            {
+                RefusedRequest.ConditionalWrite => "the entry changed after it was read, so the write was refused",
+                RefusedRequest.Write => "the server reported an unmet precondition, so the write was refused",
+                _ => "the server reported an unmet precondition",
+            },
             CliExitCode.RateLimited => "rate limited; try again later",
             CliExitCode.RequestRefused => "the server refused the request",
             _ => "the server failed or answered in a way vault does not expect",
@@ -189,4 +202,19 @@ internal static class ProblemReport
             _ => true,
         };
     }
+}
+
+/// <summary>
+/// The kind of request a refusal answered, as far as its wording needs it.
+/// </summary>
+internal enum RefusedRequest
+{
+    /// <summary>A <c>GET</c>.</summary>
+    Read,
+
+    /// <summary>A write that sent no <c>If-Match</c>: a create.</summary>
+    Write,
+
+    /// <summary>A write that sent <c>If-Match</c>: an update or a delete.</summary>
+    ConditionalWrite,
 }

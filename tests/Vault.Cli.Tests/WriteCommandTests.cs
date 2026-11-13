@@ -176,6 +176,104 @@ public sealed class WriteCommandTests
     }
 
     /// <summary>
+    /// <c>--generate</c> needs no constraint: alone it sends the flag and
+    /// nothing else, and the server generates with the owner's stored
+    /// preference.
+    /// </summary>
+    [Fact]
+    public async Task GenerateAloneSendsTheFlagAndNoConstraint()
+    {
+        WriteServer server = Created();
+
+        CliRun run = await Run(
+            server,
+            """{"fields":[{"name":"Username","value":"deploy"}]}""",
+            "create", "--vault", Vault, "--template", "WebsiteLogin", "--title", "T", "--generate", "--stdin");
+
+        Assert.Equal(0, run.ExitCode);
+        SeenRequest post = Assert.Single(server.Requests, request => request.Method == HttpMethod.Post);
+        Assert.Contains("\"generateSecret\":true", post.Body, StringComparison.Ordinal);
+        Assert.All(
+            ["style", "length", "wordCount", "characterSets", "avoidAmbiguous"],
+            member => Assert.DoesNotContain($"\"{member}\"", post.Body, StringComparison.Ordinal));
+    }
+
+    /// <summary>
+    /// <c>--vault</c> and <c>--collection</c> together, each by name or by
+    /// id, send both: the collection is looked for in that vault.
+    /// </summary>
+    [Theory]
+    [InlineData("Agents", "copilot")]
+    [InlineData(Other, "copilot")]
+    [InlineData("Agents", Copilot)]
+    [InlineData(Other, Copilot)]
+    public async Task AVaultAndACollectionTogetherSendBothIds(string vault, string collection)
+    {
+        WriteServer server = Created();
+
+        CliRun run = await Run(
+            server,
+            null,
+            "create", "--vault", vault, "--collection", collection, "--template", "SecureNote", "--title", "Note");
+
+        Assert.Equal(0, run.ExitCode);
+        Assert.StartsWith(
+            $$"""{"vaultId":"{{Other}}","collectionId":"{{Copilot}}","template":""",
+            server.Requests[^1].Body,
+            StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// A collection name is looked for only in the vault given, so a
+    /// collection of that name in another vault is absent.
+    /// </summary>
+    [Theory]
+    [InlineData("Personal")]
+    [InlineData(Vault)]
+    public async Task ACollectionNameFromAnotherVaultIsAbsentAndNothingIsCreated(string vault)
+    {
+        WriteServer server = Created();
+
+        CliRun run = await Run(
+            server,
+            null,
+            "create", "--vault", vault, "--collection", "copilot", "--template", "SecureNote", "--title", "Note");
+
+        Assert.Equal(106, run.ExitCode);
+        Assert.DoesNotContain(server.Requests, request => request.Method == HttpMethod.Post);
+    }
+
+    /// <summary>
+    /// <c>--collection</c> alone finds its vault by the collection, so a name
+    /// two vaults both hold is ambiguous rather than a guess.
+    /// </summary>
+    [Fact]
+    public async Task ACollectionNameInTwoVaultsIsAmbiguousAndNothingIsCreated()
+    {
+        const string Shared = "55555555-5555-4555-8555-555555555555";
+        string listing = VaultsBody.Replace(
+            "\"collections\":[]",
+            $$"""
+            "collections":[{"id":"{{Shared}}","vaultId":"{{Vault}}","name":"copilot","createdAtUtc":"{{Time}}","updatedAtUtc":"{{Time}}"}]
+            """,
+            StringComparison.Ordinal);
+        WriteServer server = new WriteServer()
+            .On(HttpMethod.Get, VaultsPath, WriteServer.Json(HttpStatusCode.OK, listing))
+            .On(HttpMethod.Post, EntriesPath, WriteServer.Json(
+                HttpStatusCode.Created,
+                $$"""{"id":"{{NewEntry}}","version":1}"""));
+
+        CliRun run = await Run(
+            server,
+            null,
+            "create", "--collection", "copilot", "--template", "SecureNote", "--title", "Note");
+
+        Assert.Equal(107, run.ExitCode);
+        Assert.Contains("2 collections", run.Stderr, StringComparison.Ordinal);
+        Assert.DoesNotContain(server.Requests, request => request.Method == HttpMethod.Post);
+    }
+
+    /// <summary>
     /// Stdin that is not the documented shape is refused before any request,
     /// and the diagnostic repeats none of it.
     /// </summary>
@@ -318,6 +416,28 @@ public sealed class WriteCommandTests
         Assert.DoesNotContain("may have been applied", run.Stderr, StringComparison.Ordinal);
     }
 
+    /// <summary>
+    /// A 412 is 118 by its status alone, even on a create, which sends no
+    /// <c>If-Match</c> and is not retried; the line says the write was
+    /// refused but not that the entry changed after a read, since none was
+    /// made.
+    /// </summary>
+    [Fact]
+    public async Task ACreateAnswered412Exits118AfterOneRequestWithoutClaimingARead()
+    {
+        WriteServer server = new WriteServer().On(
+            HttpMethod.Post,
+            EntriesPath,
+            WriteServer.Problem(412, "precondition-failed"));
+
+        CliRun run = await Run(server, null, "create", "--vault", Vault, "--template", "SecureNote", "--title", "T");
+
+        Assert.Equal(118, run.ExitCode);
+        Assert.Single(server.Requests);
+        Assert.Contains("unmet precondition, so the write was refused (HTTP 412)", run.Stderr, StringComparison.Ordinal);
+        Assert.DoesNotContain("after it was read", run.Stderr, StringComparison.Ordinal);
+    }
+
     // set
 
     /// <summary>
@@ -386,6 +506,29 @@ public sealed class WriteCommandTests
         Assert.Equal(0, run.ExitCode);
         Assert.Contains(
             $$"""{"name":"{{field}}","value":"{{Secret}}","sensitive":{{(sensitive ? "true" : "false")}},"existingFieldId":"{{id}}"}""",
+            server.Requests[^1].Body,
+            StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// With neither <c>--sensitive</c> nor <c>--plain</c>, an existing field
+    /// keeps its stored classification, a standard one included; only a new
+    /// field defaults to sensitive.
+    /// </summary>
+    [Fact]
+    public async Task AnExistingStandardFieldStaysStandardWithoutAFlag()
+    {
+        string entry = EntryBody(7).Replace(
+            "\"name\":\"API key\",\"sensitive\":true",
+            "\"name\":\"API key\",\"sensitive\":false",
+            StringComparison.Ordinal);
+        WriteServer server = Revisions(entry);
+
+        CliRun run = await Run(server, Secret, "set", $"{Entry}/API key", "--stdin");
+
+        Assert.Equal(0, run.ExitCode);
+        Assert.EndsWith(
+            $$"""{"name":"API key","value":"{{Secret}}","sensitive":false,"existingFieldId":"{{CustomId}}"}]}""",
             server.Requests[^1].Body,
             StringComparison.Ordinal);
     }
@@ -556,6 +699,7 @@ public sealed class WriteCommandTests
         CliRun run = await Run(server, Secret, arguments);
 
         Assert.Equal(118, run.ExitCode);
+        Assert.Contains("the entry changed after it was read, so the write was refused", run.Stderr, StringComparison.Ordinal);
         Assert.Contains("changed again on each of 3 attempts, and nothing was written", run.Stderr, StringComparison.Ordinal);
         Assert.Contains("(HTTP 412)", run.Stderr, StringComparison.Ordinal);
         Assert.DoesNotContain("may have been applied", run.Stderr, StringComparison.Ordinal);

@@ -465,8 +465,10 @@ the CLI adds no permission of its own and removes none.
   `Password` or `Secret`, which is then left out of stdin. `--style`
   (`Characters` or `Words`), `--length`, `--word-count`, `--character-sets`
   (any of `Lowercase`, `Uppercase`, `Digits`, `Symbols`, separated by commas),
-  and `--avoid-ambiguous` tighten it for the site it is for, and each is sent
-  only beside `--generate`, which is a usage error, 100, without them. Whether
+  and `--avoid-ambiguous` tighten it for the site it is for. Each constraint
+  needs `--generate`, and one given without it is a usage error, 100.
+  `--generate` alone sends no constraint, and the server generates with the
+  owner's stored generator preference. Whether
   a constraint is inside the generator's policy is the server's decision, and
   one outside it is refused, 111, never clamped. The generated value comes
   back once, in the create's response, and the CLI drops it unread; read it
@@ -563,7 +565,7 @@ code; a test holds the two tables to the same codes and meanings.
 | 105 | Forbidden: the server answered 403 | every command |
 | 106 | Absent: the server answered 404, or a reference matched no entry or no field | every command; `vault get` also for a field that holds no value and a name reference that matches no entry; `vault unset` for a field the entry does not have; every command for a `--vault` or `--collection` that matches nothing |
 | 107 | Ambiguous: a reference or a container name matched more than one candidate | every command that takes a reference, for a name reference that matches more than one entry, and every command whose vault or collection name matches more than one |
-| 108 | Conflict or precondition: the server answered 409 or 428 | the write commands, such as `vault create` for a reached quota or an unusable generator preference; a read cannot raise it |
+| 108 | Conflict or precondition: the server answered 409 or 428 | every command, by the status alone, though Vault answers 409 and 428 only to writes: `vault create` for a reached quota or an unusable generator preference, and the other write commands |
 | 109 | Rate limited: the server answered 429 after the retry cap | every command, once a 429 cannot be waited out within the budget under "Transport" |
 | 110 | Server or protocol failure: 5xx, a 1xx or success status the endpoint does not document, or a response the CLI cannot parse | every command |
 | 111 | Request refused: any other 4xx, including an oversized limit | every command, such as the 400 for `--totp` when an entry's stored seed cannot produce a code, an oversized or invalid `--limit`, `vault list` without `--vault`, and a write the server refuses as invalid, such as an unknown template, a generation constraint outside the policy, or a body over its bound |
@@ -573,7 +575,7 @@ code; a test holds the two tables to the same codes and meanings.
 | 115 | Interrupted before any child was started | every command, on Ctrl+C or `SIGTERM` before anything is written; a write interrupted in flight says it may have been applied |
 | 116 | Delivery to the child failed after it started; the child is terminated | nothing yet: `vault run`, #256 |
 | 117 | Internal error in the CLI; a started child is terminated | every command, including a write error on stdout part way through the output |
-| 118 | Version conflict: the server answered 412 to every attempt, because the entry changed between the read a write was built from and the write | `vault set`, `vault unset`, and `vault delete`, after the write was tried three times, each from a fresh read; nothing was written |
+| 118 | Version conflict: the server answered 412 to every attempt, because the entry changed between the read a write was built from and the write | every command, by the status alone, though Vault answers 412 only to a write that sent `If-Match`: `vault set`, `vault unset`, and `vault delete` after the write was tried three times, each from a fresh read, with nothing written; any other command after its one request, unretried |
 | 119 to 124 | Reserved: never raised by this release, and kept for new conditions | nothing yet |
 | 125 | The child ran and exited with a status from 100 to 125 | nothing yet: `vault run`, #256 |
 

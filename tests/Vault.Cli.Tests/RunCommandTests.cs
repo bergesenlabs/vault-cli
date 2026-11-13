@@ -528,6 +528,7 @@ public sealed class RunCommandTests
             await Task.Delay(50);
         }
 
+        Assert.Contains("ready", ChildReport.Read(harness.ReportPath)!.Events);
         child.Forward(signal);
         if (OperatingSystem.IsWindows())
         {

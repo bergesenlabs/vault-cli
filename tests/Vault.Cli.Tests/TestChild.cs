@@ -142,7 +142,20 @@ internal sealed record ChildReport(
         Dictionary<string, string> environment = new(ChildEnvironment.PlatformNames);
         Dictionary<string, string> proc = new(StringComparer.Ordinal);
         List<string> events = [];
-        foreach (string line in File.ReadAllLines(path))
+        // Read while the child may still be appending: on Windows a reader
+        // that does not share write access fails, and fails the child's
+        // next append, so both sides would see a broken report.
+        string text;
+        using (FileStream stream = new(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+        using (StreamReader reader = new(stream))
+        {
+            text = reader.ReadToEnd();
+        }
+
+        // A line still being written is left for the next read.
+        text = text[..(text.LastIndexOf('\n') + 1)];
+
+        foreach (string line in text.Split('\n', StringSplitOptions.RemoveEmptyEntries))
         {
             string[] parts = line.Split(' ');
             switch (parts[0])

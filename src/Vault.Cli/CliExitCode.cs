@@ -64,7 +64,10 @@ internal enum CliExitCode
     /// <summary>The child could not be started (#256).</summary>
     ChildNotStarted = 114,
 
-    /// <summary>Interrupted before the value was written or any child was started.</summary>
+    /// <summary>
+    /// Interrupted before the value was written or any child was started, or
+    /// as a child started, which was then killed and reaped.
+    /// </summary>
     Interrupted = 115,
 
     /// <summary>Delivery to a started child failed (#256).</summary>

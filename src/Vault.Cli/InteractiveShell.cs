@@ -45,6 +45,23 @@ internal static class InteractiveShell
         "ash", "hush", "csh", "tcsh");
 
     /// <summary>
+    /// Shells that read text glued after <c>-o</c> as the option's name:
+    /// zsh and the Korn shells, whose option parsers are <c>getopt</c>'s.
+    /// </summary>
+    private static readonly FrozenSet<string> GluedNameShells = FrozenSet.Create(
+        StringComparer.Ordinal,
+        "zsh", "ksh", "ksh93", "mksh", "lksh", "oksh", "pdksh", "posh");
+
+    /// <summary>
+    /// Shells that take <c>-o</c>'s value from the next argument and read
+    /// text glued after it as more flags, as bash's own source shows with
+    /// <c>bash -abouo emacs ignoreeof -hP</c>.
+    /// </summary>
+    private static readonly FrozenSet<string> GluedFlagsShells = FrozenSet.Create(
+        StringComparer.Ordinal,
+        "bash", "rbash", "dash", "ash");
+
+    /// <summary>
     /// Shells whose options are their own rather than the POSIX family's,
     /// several of them taking a value and then staying interactive, so only
     /// the two forms that run and exit are let through.
@@ -155,7 +172,22 @@ internal static class InteractiveShell
     /// and any other long option the rule does not know
     /// is refused, because one of those shells may read it as either.
     /// </summary>
+    /// <remarks>
+    /// Text glued after <c>-o</c> or <c>-O</c> is read two ways. zsh and the
+    /// Korn shells take it as the option's name. bash, dash, and BusyBox ash
+    /// take the option's value from the next argument and go on reading the
+    /// glued letters as more flags, so <c>bash -oi emacs</c> is
+    /// <c>-o emacs -i</c>. A shell known to be in one family is read its
+    /// way; any other, <c>sh</c> above all, which may be either, is refused
+    /// when either reading is interactive.
+    /// </remarks>
     private static bool IsInteractivePosix(IReadOnlyList<string> arguments, string shell)
+    {
+        return (!GluedFlagsShells.Contains(shell) && IsInteractivePosix(arguments, shell, gluedIsName: true))
+            || (!GluedNameShells.Contains(shell) && IsInteractivePosix(arguments, shell, gluedIsName: false));
+    }
+
+    private static bool IsInteractivePosix(IReadOnlyList<string> arguments, string shell, bool gluedIsName)
     {
         bool terminalOption = shell is "mksh" or "lksh";
         bool command = false;
@@ -204,7 +236,7 @@ internal static class InteractiveShell
                 if (flag is 'o' or 'O' || (terminalOption && flag == 'T'))
                 {
                     string glued = argument[(position + 1)..];
-                    if (glued.Length > 0)
+                    if (glued.Length > 0 && gluedIsName)
                     {
                         // zsh, ksh93, and mksh read the rest of the cluster as
                         // the option's name, so it is read as that and not

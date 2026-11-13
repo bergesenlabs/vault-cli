@@ -661,7 +661,8 @@ The CLI handles four signals: `SIGINT` (Ctrl+C), `SIGTERM`, `SIGQUIT`
 starts, each stops the run with 115 and no child. One that arrives while the
 child is being started counts as before it, since the child did not exist to
 receive it: the CLI kills the child, waits until it has been reaped, and exits
-115, on every platform. Once it has started, the
+115, on every platform. That child may have run for a moment before it was
+killed, so 115 says no child is left running, not that none ever ran. Once it has started, the
 CLI waits for the child and does not exit before it. On Linux and macOS
 `SIGTERM` is forwarded to the child, and so are `SIGINT`, `SIGQUIT`, and
 `SIGHUP`, except when the CLI is in the foreground process group of its
@@ -696,7 +697,11 @@ ends a process, such as `SIGUSR1` or `SIGKILL`, and the Windows
 The child's status passes through unchanged unless it lies from 100 to 125,
 the CLI's reserved range, in which case the CLI exits 125 and writes the
 child's actual status to stderr in one line. So 0 to 99 and 126 and above are
-the child's own, 100 to 115 mean the CLI failed and started nothing, 117 means
+the child's own, 100 to 114 mean the CLI failed and started nothing, 115 means
+the run was interrupted and no child is left running, either because none was
+started or because one started at the same moment as the signal and was
+killed and reaped before the CLI exited, having perhaps run for a moment, so
+a wrapper must not read 115 as proof that the command did nothing, 117 means
 the CLI failed unexpectedly and, if it had started the child, killed it and
 waited for it, and 125 means stderr says what the child returned. A child killed by a signal on
 Linux and macOS is reported as 128 plus the signal number, as a shell reports
@@ -803,7 +808,7 @@ code; a test holds the two tables to the same codes and meanings.
 | 112 | Incomplete: the server marked a result truncated where a complete one was required | `vault list` and `vault search` with `--complete`, and every command that takes a reference when the search that resolves a name reference was truncated |
 | 113 | Interactive shell refused as the target | `vault run`, before any request, for a shell with nothing to run, unless `--allow-interactive-shell` is given |
 | 114 | Child could not be started: not found or not executable | `vault run`, before any request, for a command not found, not executable, or on Windows a batch file, and for a start the operating system refuses |
-| 115 | Interrupted before any child was started | every command, on Ctrl+C, `SIGTERM`, Ctrl+Break on Windows, or `SIGQUIT` and `SIGHUP` on Linux and macOS, before anything is written, and `vault run` before its child starts; a write interrupted in flight says it may have been applied |
+| 115 | Interrupted before any child was started, or as one started, in which case that child was killed and reaped before the CLI exited | every command, on Ctrl+C, `SIGTERM`, Ctrl+Break on Windows, or `SIGQUIT` and `SIGHUP` on Linux and macOS, before anything is written, and `vault run` before its child starts or while it is starting; a write interrupted in flight says it may have been applied |
 | 116 | Delivery to the child failed after it started; the child is terminated | nothing yet: `vault run`'s delivery outside the environment, [vault-cli#3](https://github.com/bergesenlabs/vault-cli/issues/3) |
 | 117 | Internal error in the CLI; a started child is terminated | every command, including a write error on stdout part way through the output; `vault run` after its child started, once the child is killed and reaped |
 | 118 | Version conflict: the server answered 412 to every attempt, because the entry changed between the read a write was built from and the write | every command, by the status alone, though Vault answers 412 only to a write that sent `If-Match`: `vault set`, `vault unset`, and `vault delete` after the write was tried three times, each from a fresh read, with nothing written; any other command after its one request, unretried |

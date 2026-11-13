@@ -238,6 +238,250 @@ public sealed class ProcessTests
         Assert.Contains("interrupted", run.Stderr, StringComparison.Ordinal);
     }
 
+    /// <summary>
+    /// The real process, run as a script runs it: the child writes to the
+    /// CLI's own stdout, which is a pipe here, so the streams are inherited;
+    /// the child sees the value and not the key; and no file under the CLI's
+    /// temporary directory holds the value. Linux only, where the origin can
+    /// be made trusted.
+    /// </summary>
+    [LinuxFact]
+    public async Task ARunInheritsTheStreamsAndLeavesNoFile()
+    {
+        const string value = "process-run-value-41d";
+        await using TrustedOrigin origin = await TrustedOrigin.StartAsync(value);
+
+        ProcessRun run = await ProcessRun.StartAsync(
+            origin.Environment,
+            [
+                "run", "--secret", $"DB_PASSWORD={CliHarness.EntryId:D}/Password", "--",
+                "sh", "-c", "printf '%s %s' \"${#DB_PASSWORD}\" \"${VAULT_AGENT_KEY:-none}\"; exit 3",
+            ]);
+
+        Assert.True(run.ExitCode == 3, run.Stderr);
+        Assert.Equal($"{value.Length} none", Encoding.UTF8.GetString(run.Stdout));
+        Assert.Empty(run.Stderr);
+        Assert.DoesNotContain(run.Arguments, argument => argument.Contains(value, StringComparison.Ordinal));
+        foreach (string file in run.TemporaryFiles)
+        {
+            Assert.DoesNotContain(value, await File.ReadAllTextAsync(file), StringComparison.Ordinal);
+        }
+    }
+
+    /// <summary>
+    /// Each signal sent to the CLI while its child runs reaches the child
+    /// exactly once, and the CLI exits with the child's status only once the
+    /// child has exited. The CLI is started under <c>setsid</c>, in a session
+    /// with no controlling terminal, so <c>SIGINT</c> and <c>SIGQUIT</c> are
+    /// forwarded too, whatever terminal the test host itself has.
+    /// </summary>
+    [LinuxTheory]
+    [InlineData("TERM", "SIGTERM")]
+    [InlineData("INT", "SIGINT")]
+    [InlineData("HUP", "SIGHUP")]
+    [InlineData("QUIT", "SIGQUIT")]
+    public async Task ASignalToTheCliReachesTheChild(string signal, string recorded)
+    {
+        await using TrustedOrigin origin = await TrustedOrigin.StartAsync("signal-value");
+        using RunHarness files = new();
+        Dictionary<string, string> environment = new(origin.Environment, StringComparer.Ordinal)
+        {
+            [TestChild.ReportVariable] = files.ReportPath,
+            [TestChild.WaitVariable] = "1",
+            [TestChild.ExitVariable] = "7",
+        };
+
+        ProcessRun run = await ProcessRun.StartAsync(
+            environment,
+            ["run", "--secret", $"DB_PASSWORD={CliHarness.EntryId:D}/Password", "--", .. RunHarness.Child()],
+            launcher: "setsid",
+            whileRunning: async process =>
+            {
+                Stopwatch waited = Stopwatch.StartNew();
+                while (ChildReport.Read(files.ReportPath)?.Events.Contains("ready") != true
+                    && waited.Elapsed < TimeSpan.FromSeconds(30))
+                {
+                    await Task.Delay(50);
+                }
+
+                Assert.False(process.HasExited, "The CLI exited before its child.");
+                using Process kill = Process.Start("kill", [$"-{signal}", process.Id.ToString(System.Globalization.CultureInfo.InvariantCulture)])!;
+                await kill.WaitForExitAsync();
+            });
+
+        Assert.True(run.ExitCode == 7, run.Stderr);
+        Assert.Empty(run.Stderr);
+        Assert.Equal(["ready", "signal " + recorded], ChildReport.Read(files.ReportPath)!.Events);
+    }
+
+    /// <summary>
+    /// Started with <c>SIGHUP</c> ignored, as <c>nohup</c> starts it, the CLI
+    /// leaves it ignored: a hangup sent to it neither ends it nor reaches the
+    /// child, which inherits the ignored disposition, and a later
+    /// <c>SIGTERM</c> is still forwarded.
+    /// </summary>
+    [LinuxFact]
+    public async Task AnIgnoredHangupStaysIgnored()
+    {
+        await using TrustedOrigin origin = await TrustedOrigin.StartAsync("nohup-value");
+        using RunHarness files = new();
+        Dictionary<string, string> environment = new(origin.Environment, StringComparer.Ordinal)
+        {
+            [TestChild.ReportVariable] = files.ReportPath,
+            [TestChild.WaitVariable] = "1",
+            [TestChild.ExitVariable] = "7",
+        };
+
+        ProcessRun run = await ProcessRun.StartAsync(
+            environment,
+            ["-c", "trap '' HUP; exec \"$0\" \"$@\"", RunHarness.DotnetHost(), Path.Combine(AppContext.BaseDirectory, "vault.dll"),
+                "run", "--secret", $"DB_PASSWORD={CliHarness.EntryId:D}/Password", "--", .. RunHarness.Child()],
+            launcher: "sh",
+            hostless: true,
+            whileRunning: async process =>
+            {
+                Stopwatch waited = Stopwatch.StartNew();
+                while (ChildReport.Read(files.ReportPath)?.Events.Contains("ready") != true
+                    && waited.Elapsed < TimeSpan.FromSeconds(30))
+                {
+                    await Task.Delay(50);
+                }
+
+                string id = process.Id.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                using (Process hangup = Process.Start("kill", ["-HUP", id])!)
+                {
+                    await hangup.WaitForExitAsync();
+                }
+
+                await Task.Delay(1500);
+                Assert.False(process.HasExited, "A hangup the CLI was started ignoring ended it.");
+                using Process term = Process.Start("kill", ["-TERM", id])!;
+                await term.WaitForExitAsync();
+            });
+
+        Assert.True(run.ExitCode == 7, run.Stderr);
+        ChildReport child = ChildReport.Read(files.ReportPath)!;
+        Assert.Equal(["ready", "signal SIGTERM"], child.Events);
+        string mask = child.IgnoredSignals!;
+        Assert.True(
+            (ulong.Parse(mask, System.Globalization.NumberStyles.HexNumber, System.Globalization.CultureInfo.InvariantCulture) & 1) != 0,
+            "The child did not inherit SIGHUP ignored: SigIgn " + mask);
+    }
+
+    /// <summary>
+    /// Every signal the CLI handles, sent while <c>vault run</c> is still
+    /// waiting on a server that never answers, exits 115 and starts no child.
+    /// </summary>
+    [LinuxTheory]
+    [InlineData("TERM")]
+    [InlineData("INT")]
+    [InlineData("QUIT")]
+    [InlineData("HUP")]
+    public async Task ASignalBeforeTheChildStartsExits115(string signal)
+    {
+        using QuietListener silent = new();
+        using RunHarness files = new();
+        Dictionary<string, string> environment = Environment(CliHarness.IssuedKey(), $"https://127.0.0.1:{silent.Port}");
+        environment[TestChild.ReportVariable] = files.ReportPath;
+
+        ProcessRun run = await ProcessRun.StartAsync(
+            environment,
+            ["run", "--secret", $"DB_PASSWORD={CliHarness.EntryId:D}/Password", "--", .. RunHarness.Child()],
+            async process =>
+            {
+                Stopwatch waited = Stopwatch.StartNew();
+                while (!silent.WasConnected && waited.Elapsed < TimeSpan.FromSeconds(20))
+                {
+                    await Task.Delay(50);
+                }
+
+                Assert.True(silent.WasConnected, "The CLI never connected.");
+                using Process kill = Process.Start("kill", [$"-{signal}", process.Id.ToString(System.Globalization.CultureInfo.InvariantCulture)])!;
+                await kill.WaitForExitAsync();
+            });
+
+        Assert.True(run.ExitCode == 115, run.Stderr);
+        Assert.Empty(run.Stdout);
+        Assert.Null(ChildReport.Read(files.ReportPath));
+    }
+
+    /// <summary>
+    /// Under a terminal, a Ctrl+C typed there reaches every process in the
+    /// foreground group, the child included, so the CLI does not send a
+    /// second copy: the child records exactly one <c>SIGINT</c>, and the CLI
+    /// exits with its status. <c>script</c> gives the run a terminal of its
+    /// own, with the CLI as its session leader, and the Ctrl+C is typed into it.
+    /// </summary>
+    [LinuxFact]
+    public async Task ACtrlCAtATerminalReachesTheChildOnce()
+    {
+        await using TrustedOrigin origin = await TrustedOrigin.StartAsync("terminal-value");
+        using RunHarness files = new();
+        string[] child = RunHarness.Child();
+        string command = string.Join(' ', new[]
+        {
+            RunHarness.DotnetHost(), Path.Combine(AppContext.BaseDirectory, "vault.dll"), "run", "--secret",
+            $"DB_PASSWORD={CliHarness.EntryId:D}/Password", "--",
+        }.Concat(child).Select(Quote));
+        ProcessStartInfo start = new("script")
+        {
+            RedirectStandardInput = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+        };
+        foreach (string argument in new[] { "-q", "-e", "-c", "exec " + command, "/dev/null" })
+        {
+            start.ArgumentList.Add(argument);
+        }
+
+        foreach ((string name, string value) in origin.Environment)
+        {
+            start.Environment[name] = value;
+        }
+
+        start.Environment.Remove(CliCredential.KeyFileVariable);
+        start.Environment.Remove(CliCredential.KeyCredentialVariable);
+        start.Environment[TestChild.ReportVariable] = files.ReportPath;
+        start.Environment[TestChild.WaitVariable] = "1";
+        start.Environment[TestChild.ExitVariable] = "7";
+
+        using Process script = Process.Start(start)!;
+        Task<string> stdout = script.StandardOutput.ReadToEndAsync();
+        Task<string> stderr = script.StandardError.ReadToEndAsync();
+        Stopwatch waited = Stopwatch.StartNew();
+        while (ChildReport.Read(files.ReportPath)?.Events.Contains("ready") != true
+            && waited.Elapsed < TimeSpan.FromSeconds(30))
+        {
+            await Task.Delay(50);
+        }
+
+        await script.StandardInput.WriteAsync('\u0003');
+        await script.StandardInput.FlushAsync();
+        try
+        {
+            await script.WaitForExitAsync().WaitAsync(ProcessLimit);
+        }
+        finally
+        {
+            if (!script.HasExited)
+            {
+                script.Kill(entireProcessTree: true);
+            }
+        }
+
+        string output = await stdout;
+        Assert.True(
+            ChildReport.Read(files.ReportPath)!.Events.SequenceEqual(["ready", "signal SIGINT"]),
+            $"events: {string.Join(", ", ChildReport.Read(files.ReportPath)!.Events)}; output: {output}; {await stderr}");
+        Assert.Equal(7, script.ExitCode);
+    }
+
+    private static string Quote(string argument)
+    {
+        return "'" + argument.Replace("'", "'\\''", StringComparison.Ordinal) + "'";
+    }
+
     private static Dictionary<string, string> Environment(string key, string url)
     {
         return new Dictionary<string, string>(StringComparer.Ordinal)
@@ -273,16 +517,30 @@ public sealed class ProcessTests
         public static async Task<ProcessRun> StartAsync(
             Dictionary<string, string> environment,
             string[] arguments,
-            Func<Process, Task>? whileRunning = null)
+            Func<Process, Task>? whileRunning = null,
+            string? launcher = null,
+            bool hostless = false)
         {
             using TemporaryDirectory temporary = new();
-            ProcessStartInfo start = new(DotnetHost())
+            ProcessStartInfo start = new(launcher ?? DotnetHost())
             {
                 RedirectStandardOutput = true,
                 RedirectStandardError = true,
                 UseShellExecute = false,
             };
-            start.ArgumentList.Add(Path.Combine(AppContext.BaseDirectory, "vault.dll"));
+            if (launcher is not null && !hostless)
+            {
+                // A launcher that execs the CLI in place, such as setsid,
+                // so the process the test signals is the CLI itself.
+                start.ArgumentList.Add(DotnetHost());
+            }
+
+            if (!hostless)
+            {
+                // Hostless: the arguments start the CLI themselves, as a
+                // shell that execs it does.
+                start.ArgumentList.Add(Path.Combine(AppContext.BaseDirectory, "vault.dll"));
+            }
             foreach (string argument in arguments)
             {
                 start.ArgumentList.Add(argument);
@@ -351,6 +609,51 @@ public sealed class ProcessTests
             }
 
             return executable;
+        }
+    }
+
+    /// <summary>
+    /// A TLS origin that answers every field read with one value, made
+    /// trusted for the CLI process through <c>SSL_CERT_FILE</c>, with the
+    /// environment that points the CLI at it with a valid key.
+    /// </summary>
+    private sealed class TrustedOrigin : IAsyncDisposable
+    {
+        private readonly X509Certificate2 certificate;
+        private readonly TlsServer server;
+        private readonly TemporaryDirectory anchors;
+
+        private TrustedOrigin(X509Certificate2 certificate, TlsServer server, TemporaryDirectory anchors, Dictionary<string, string> environment)
+        {
+            this.certificate = certificate;
+            this.server = server;
+            this.anchors = anchors;
+            Environment = environment;
+        }
+
+        public Dictionary<string, string> Environment { get; }
+
+        public static async Task<TrustedOrigin> StartAsync(string value)
+        {
+            X509Certificate2 certificate = TestCertificates.CreateServerCertificate();
+            TlsServer server = new(certificate, _ => TlsServer.Json(Json.Field(value)));
+            TemporaryDirectory anchors = new();
+            string pem = Path.Combine(anchors.Path, "anchor.pem");
+            await File.WriteAllTextAsync(pem, TestCertificates.Pem(certificate));
+            return new TrustedOrigin(certificate, server, anchors, new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                [CliEndpoint.Variable] = server.Origin,
+                [CliCredential.KeyVariable] = CliHarness.IssuedKey(),
+                ["SSL_CERT_FILE"] = pem,
+                ["SSL_CERT_DIR"] = anchors.Path,
+            });
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            await server.DisposeAsync();
+            anchors.Dispose();
+            certificate.Dispose();
         }
     }
 

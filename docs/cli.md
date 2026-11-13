@@ -27,12 +27,14 @@ vault list --vault Personal --complete         # every entry, or exit 112
 vault search github --vault Personal           # entries matching a query
 DB_PASSWORD="$(vault get 'Personal/Work/Prod DB/Password')"   # an entry by name
 printf '%s' "$TOKEN" | vault set 'Agents/ci/Deploy/Token' --stdin   # a value from stdin
+vault run --secret DB_PASSWORD='Personal/Prod DB/Password' -- ./deploy.sh   # a child's environment
 ```
 
 ## What this release does
 
-This release has eight commands. `vault get` reads one field, or one TOTP code,
-of an entry named by its identifier or by its vault and title. `vault vaults`,
+This release has nine commands. `vault get` reads one field, or one TOTP code,
+of an entry named by its identifier or by its vault and title. `vault run`
+starts a command with values in its environment and nowhere else. `vault vaults`,
 `vault list`, and `vault search` show what a key can reach without disclosing
 any secret. `vault create`, `vault set`, `vault unset`, and `vault delete`
 write, with every value from stdin or from the server's generator and none
@@ -42,8 +44,9 @@ Vault directly or through an HTTPS proxy, and waits out a rate limit within a
 fixed budget. Each of the following arrives in a later release, and until then
 is refused or absent rather than half there:
 
-- `vault run`, which places values in a child process's environment (#256),
-  with CI masking and delivery on stdin (#511).
+- masking for GitHub Actions, and delivery that keeps values out of the
+  child's environment, for `vault run`
+  ([vault-cli#3](https://github.com/bergesenlabs/vault-cli/issues/3)).
 
 There is no plaintext mode, for a local server or any other.
 
@@ -606,6 +609,293 @@ failure after the server answered the write with its success status, such as
 an answer whose body the CLI cannot read, or stdout failing as the result is
 written (117), says the write was applied.
 
+## `vault run`
+
+```text
+vault run --secret NAME=<reference> [--secret NAME=<reference>]... [--allow-interactive-shell] [--url <https-url>] [--key-file <path> | --key-credential <target>] -- <command> [args...]
+```
+
+```sh
+vault run --secret DB_PASSWORD='Personal/Prod DB/Password' -- ./deploy.sh --env prod
+```
+
+```powershell
+vault run --secret PW=3f2a8c1e-5b7d-4e9f-a0c1-2d3e4f5a6b7c/Password -- python sync.py --dry-run
+```
+
+`vault run` reads every `--secret NAME=<reference>`, one field read per value
+in the reference syntax under "References", then starts the command after `--`
+with each value in its environment under its name, waits for it, and exits
+with its status. Everything after the first `--` is the child's command line,
+passed on as given, with the one limit on Linux and macOS under "Finding the
+command"; the CLI reads it only to find the command and to apply the shell
+rule below. Nothing else changes:
+the CLI's own environment and the calling shell's are never touched, and no
+value is written to a file, put on the child's command line, or printed.
+
+- At least one `--secret` is required, and `--` before the command. `NAME` is
+  ASCII letters, digits, and underscores, not starting with a digit, so every
+  shell and platform can hold it. A name given twice is refused rather than
+  resolved last-wins. Each is a usage error, 100, before any request, and the
+  diagnostic names a `--secret` by its position, never by what was typed.
+- The child's environment is the CLI's, without `VAULT_AGENT_KEY`,
+  `VAULT_AGENT_KEY_FILE`, and `VAULT_AGENT_KEY_CREDENTIAL`, which are always
+  removed, plus the values. A `--secret` name that the remaining environment
+  already holds is refused with 100 rather than replacing it; unset it first.
+  Because the credential variables are removed before that check,
+  `--secret VAULT_AGENT_KEY=<reference>` is how a child that calls Vault
+  itself is given a narrower key of its own. On Windows a name is not
+  case-sensitive, so `Path` and `PATH`, or `token` and `TOKEN`, are one
+  variable for every one of these checks.
+- If any reference fails, for any reason, no child starts and the run exits
+  with that failure's code. Every check that needs no request, the names, the
+  command, and the shell rule, runs before the first value is read, so a run
+  that cannot start costs no disclosure.
+- The child inherits the CLI's stdin, stdout, stderr, and working directory,
+  so pipes, redirects, and interactive programs behave as they would without
+  the CLI in front. On Linux and macOS the child starts with `SIGPIPE` at its
+  default action, as a shell starts a command, even though the .NET runtime
+  ignores it in the CLI itself, so `yes | head -1` stops quietly when `head`
+  is done. That holds even when the CLI was itself started with `SIGPIPE`
+  ignored; Python's `subprocess` resets it for a child the same way by
+  default.
+
+### Finding the command
+
+The CLI finds the command itself and starts the file it found. A name with a
+directory part is a path. Any other name is looked up in `PATH`: on Linux and
+macOS in each entry in turn, an empty entry being the working directory,
+passing over files the kernel says this process may not execute; on Windows
+in each entry, as
+given and then with each `PATHEXT` extension, so `python` finds `python.exe`,
+and the first match decides, as in PowerShell. On Windows the working
+directory is not searched unless `PATH` names it, so a `python.exe` dropped
+beside a script cannot stand in for the real one, and only an `.exe` or
+`.com` file is started. A `.bat` or `.cmd` file is refused with 114, because
+Windows runs it through `cmd.exe`, which reads its arguments by quoting rules
+of its own, so an argument could become another command; write
+`cmd /c deploy.cmd ...` where that is meant (`cmd //c` in Git Bash). Any
+other first match, such as a `.vbs`, `.js`, or `.py` file that `PATHEXT`
+lists, is refused with 114 too, with its extension named, rather than passed
+over for a program in a later folder; name the program that runs it, as in
+`python sync.py`. A name found by its 8.3 short form, such as `POWERS~1`, is
+judged by its long name. A command
+that is not found or not executable exits 114 with no child. One case is
+found only at the start, after the values have been read: a file the kernel
+will not run as it stands, such as a script without a `#!` line, which a shell
+would hand to `sh` and `vault run` reports as 114.
+
+Arguments reach the child exactly, with one limit on Linux and macOS: the
+.NET runtime the CLI is built on reads its arguments and its environment as
+UTF-8, so bytes that are not valid UTF-8, such as `$'\xff'`, reach the child
+with each invalid sequence replaced by U+FFFD, in an argument and in an
+inherited variable alike. Valid UTF-8 passes through unchanged. On Windows
+each argument is quoted by the C
+runtime's rules, which Python's `sys.argv` and `CommandLineToArgvW` follow, so
+the child reads back what was given, spaces, quotes, and backslashes included.
+Two shells change arguments before `vault` receives them, as they do for any
+program they start. Windows PowerShell 5.1 drops an empty argument and strips
+the quotes inside one. Git Bash rewrites an argument that looks like a POSIX
+path into a Windows path, so `cmd /c` arrives as `cmd C:/`; there write
+`cmd //c`, or set `MSYS_NO_PATHCONV=1`.
+
+### Interactive shells
+
+A shell that would read commands from a terminal or stdin is refused with
+113, because it would hold the values for every one of them and for its
+history. So a shell runs only in a few forms that run a command or a script
+and exit, listed below, and every other form is refused with 113, including
+many that would in fact run and exit. The rule is a list of what is allowed
+rather than of what is interactive, because each shell reads its options its
+own way, and a rule that read them was got past in four review rounds by a
+spelling one shell understood differently. The decision is made on the file found, and on that file
+with its links resolved, so neither a symbolic link with another name nor a path
+through `..` gets around it; a hard link or a renamed copy does, because
+nothing about it names a shell. These are shells: `sh`, `bash`, `rbash`, `dash`,
+`zsh`, `ksh`, `ksh93`, `mksh`, `lksh`, `oksh`, `pdksh`, `yash`, `posh`, `ash`,
+`hush`, `csh`, `tcsh`, BusyBox run as one of them, `fish`, `nu`, `xonsh`,
+`elvish`, `pwsh`, `powershell`, and on Windows `cmd`. On Windows a name is
+compared without case and without its `.exe`, so Git Bash's `bash.exe` and
+`sh.exe` are shells too.
+
+| Shell | Runs only as | Then |
+| --- | --- | --- |
+| POSIX shells, BusyBox `sh` and `ash` | optional leading options, each its own argument: a `-` cluster of `e`, `u`, `x`, and `v` only (`-e`, `-eux`), or `-o` or `+o` followed by `errexit`, `nounset`, `pipefail`, `xtrace`, or `verbose`, spelled exactly | `-c` and a command, or a script path, optionally after `--` |
+| `fish`, `nu`, `xonsh`, `elvish` | nothing before | `-c` and a command, or a script path |
+| `cmd` | optional `/d`, `/q`, `/s`, `/a`, `/u`, `/e:on`, `/e:off`, `/v:on`, `/v:off`, `/f:on`, `/f:off`, each its own argument, without case | `/c` or `/r` as its own argument, then the command |
+| `pwsh`, `powershell` | optional `-NoProfile` (`-nop`), `-NonInteractive` (`-noni`), `-NoLogo` (`-nol`), and `-ExecutionPolicy` (`-ep`, `-ex`) with one of `AllSigned`, `Bypass`, `Default`, `RemoteSigned`, `Restricted`, `Undefined`, `Unrestricted`, without case | `-Command` (`-c`) and a command, or `-File` (`-f`) and a script path; a bare script path is refused |
+
+A command or a script path is refused if it is empty, has whitespace at
+either end, since PowerShell trims each argument, or starts with `-`, `+`, a
+Unicode hyphen or dash (U+2010 to U+2015, which PowerShell reads as `-`), or
+the minus sign U+2212, or, for PowerShell on every platform, with `/`, which
+it reads as a parameter prefix. Those are the spellings the shells here are
+known to read as an option or to skip. So give PowerShell a script as `-File ./sync.ps1` rather
+than by an absolute path starting with `/`. Each parameter and switch above is
+compared exactly, so the same name spelt with another dash, with `/`, or with
+whitespace around it is refused rather than matched.
+
+A script path must also name, from the working directory, a file a shell
+reads as a script and not as a terminal or a stream: an existing, non-empty
+file that is not a directory. On Linux and macOS its links are resolved first,
+and nothing under `/dev`, `/proc`, or `/sys` qualifies, so `bash /dev/stdin`,
+`bash -- /dev/fd/0`, `bash /dev/tty`, and `bash <(cat)` are refused; a FIFO,
+a socket, or a device node elsewhere has no size and is refused by the same
+test, as is an empty script, which would do nothing. On Windows a device name
+such as `CON`, `CONIN$`, or `NUL`, with or without an extension, and a `\\.\`
+or `\\?\` path are refused, and so is a link Git Bash, MSYS2, or Cygwin
+follows where Windows does not: a file with the System attribute, a `.lnk`
+file, or a file that starts as either does, which is what `ln -s /dev/tty`
+and `mkfifo` make there. A script that does not exist is refused with 113
+as well, not 114, because it is the shell, which does exist, that would be
+started. The check runs with the others before the first value is read.
+
+Arguments after the command or the script are the child's own. Everything
+else is refused: no command at all, any other option, a long option, an option
+glued to another or to its value (`-ec`, `-oerrexit`, `/q/c`, `-Command:x`),
+an abbreviation not listed, `-NoExit` or `-Interactive`, and BusyBox given an option or another `busybox` name as its applet (`busybox busybox sh`, busybox-w32's `busybox64 --busybox sh`), since BusyBox then takes the applet from a later argument. So
+`bash -c 'make test'`, `bash -eu deploy.sh`, `bash -o pipefail -c '<command>'`,
+`cmd /d /c deploy.cmd`, and `pwsh -NoProfile -File sync.ps1` run, and `bash`,
+`bash -i`, `bash -s`, `bash -ec '<command>'`, `bash --norc script.sh`,
+`bash /dev/stdin`, `cmd /k`, `pwsh sync.ps1`, and `pwsh -NoExit -Command x`
+are refused. What the list guarantees is that every form it lets through is
+one of these spellings, compared exactly, with a command or a script that
+passes the two checks above; that each spelling does what the shell's own
+documentation says is taken from that documentation.
+
+The rule is a guard against starting an interactive shell by mistake, not a
+security boundary. A child given the values can do anything with them, and
+these are not detected: a shell started by another program, such as
+`env bash`, `sudo -E bash`, `nohup bash`, `script`, `tmux`, or a script that
+runs `exec bash -i`; a renamed or hard-linked copy of a shell; and any
+launcher not named above.
+
+`--allow-interactive-shell` overrides the refusal for one invocation. It has
+no environment variable and no configuration form, so it has to be written
+beside each command it applies to.
+
+### Signals and Ctrl+C
+
+The CLI handles four signals: `SIGINT` (Ctrl+C), `SIGTERM`, `SIGQUIT`
+(Ctrl+Break on Windows), and on Linux and macOS `SIGHUP`. Before the child
+starts, each stops the run with 115 and no child. One that arrives while the
+child is being started counts as before it, since the child did not exist to
+receive it: the CLI kills the child, waits until it has been reaped, and exits
+115, on every platform. That child may have run for a moment before it was
+killed, so 115 says no child is left running, not that none ever ran. Once it has started, the
+CLI waits for the child and does not exit before it. On Linux and macOS
+`SIGTERM` is forwarded to the child, and so are `SIGINT`, `SIGQUIT`, and
+`SIGHUP`, except when the CLI is in the foreground process group of its
+terminal: there a Ctrl+C or a Ctrl+Backslash typed at the terminal has
+already reached the child, and a second copy would interrupt the child's own
+handling of the first. A real hangup is not held back: by the time the CLI
+handles it the terminal is already gone, so it forwards it, and a child in the
+terminal's foreground group can receive it twice. A signal the CLI was started
+with ignored, as `nohup` ignores `SIGHUP`, stays ignored on Linux, for the CLI
+and the child alike. On Windows the console sends Ctrl+C and
+Ctrl+Break to every process attached to it, the child included, so the CLI
+only stays until the child exits. A closing console window, a log-off, or a
+shutdown is the exception: Windows ends the CLI as soon as it has been told,
+whatever the CLI asks, so it cannot report 115 or wait, and the child receives
+the same event on its own.
+
+A signal sent to the CLI's whole process group, as systemd does by default
+and as GNU `timeout` does unless given `--foreground`, reaches the child
+directly and again through the CLI, because the child shares the group. Send
+it to the CLI alone where the child must see it once. That holds for
+`SIGTERM`, and for any of the four when the CLI has no controlling terminal
+or is not in its foreground group. While the CLI is in its terminal's
+foreground group, `SIGINT`, `SIGQUIT`, and `SIGHUP` are not forwarded, so one
+sent to the whole group reaches the child once, and one sent to the CLI alone,
+such as `kill -INT <pid of vault>`, does not reach the child at all; send it to
+the group, or to the child. Any other signal that
+ends a process, such as `SIGUSR1` or `SIGKILL`, and the Windows
+`TerminateProcess`, ends the CLI at once and leaves the child running.
+
+### Exit status
+
+The child's status passes through unchanged unless it lies from 100 to 125,
+the CLI's reserved range, in which case the CLI exits 125 and writes the
+child's actual status to stderr in one line. So 0 to 99 and 126 and above are
+the child's own, 100 to 114 mean the CLI failed and started nothing, 115 means
+the run was interrupted and no child is left running, either because none was
+started or because one started at the same moment as the signal and was
+killed and reaped before the CLI exited, having perhaps run for a moment, so
+a wrapper must not read 115 as proof that the command did nothing, 117 means
+the CLI failed unexpectedly and, if it had started the child, killed it and
+waited for it, and 125 means stderr says what the child returned. A child killed by a signal on
+Linux and macOS is reported as 128 plus the signal number, as a shell reports
+it, so `SIGKILL` is 137.
+
+On Windows a status is 32 bits and passes through whole, negative `NTSTATUS`
+values included, but it also folds when its low byte lies from 100 to 125,
+because Git Bash, which GitHub Actions uses for `shell: bash`, reduces `$?` to
+the low byte. A worked example: a Python script that exits 117 makes
+`vault run` exit 125 and write
+
+```text
+vault: the child exited with status 117, which vault run reports as 125 because the CLI reserves 100 to 125
+```
+
+A child that crashes with `0xC0000374`, a heap corruption, whose low byte is
+116, also exits 125, with `status -1073740940 (0xC0000374)` on that line,
+where Git Bash would otherwise have shown 116, a CLI code. A crash with
+`0xC0000005`, whose low byte is 5, passes through as itself.
+
+### What the environment exposes
+
+Environment variables are readable, and the guarantee here is narrower than it
+looks. `/proc/<pid>/environ` is readable by the same user and by root; CI logs
+print environments on failure and under `set -x`; container inspection shows
+an image's environment; every process the child starts inherits the values.
+
+The controls, each with its limit:
+
+- Values go only into the child's environment block. The CLI's own environment
+  and the calling shell's are never changed, and no value is written to a
+  file, a temporary file, the child's command line, stdout, or stderr. The
+  child still holds them for its whole life, where everything above applies.
+- The credential variables are removed from what the child inherits. That
+  limits accidental inheritance and is not a boundary: the child runs as the
+  same user and can read a key file the CLI could read.
+- No child starts unless every reference resolved.
+- An interactive shell is refused as the target, decided on the resolved file,
+  with a per-invocation override only.
+- Resolved values are cleared from the CLI's own buffers once the child has
+  started. That is hygiene and not a control: strings, and the block handed to
+  the operating system, are beyond it.
+
+Not mitigated: `/proc/<pid>/environ`, root, core dumps of the child, and
+whatever the child does with a value. A caller who cannot accept that wants
+the delivery path that keeps values out of the environment, which
+[vault-cli#3](https://github.com/bergesenlabs/vault-cli/issues/3) adds with
+masking for GitHub Actions; neither is in this release.
+
+### With vivere-cli
+
+[vivere-cli](https://github.com/bergesenlabs/vivere-cli) is a separate Go
+tool, not a Vault client. `vivere run` wraps a scheduled command and reports
+to a Vivere heartbeat monitor that it started, the exit code, the duration,
+and the last 16 KB of its combined stdout and stderr. Each statement here is
+checked against its README and [`cli/run.go` at commit
+`f3327f5f9a10`](https://github.com/bergesenlabs/vivere-cli/blob/f3327f5f9a10/cli/run.go).
+
+- Compose them as
+  `vivere run -- vault run --secret NAME=<reference> -- ./job.sh`, so the
+  secret reaches only the job's environment and never vivere's own.
+- vivere uploads the job's output tail, so a job that prints a secret sends
+  that secret to the monitor.
+- `vivere run --timeout` stops its command with a kill that cannot be caught
+  (Go's `exec.CommandContext` default; vivere does not set `Cancel` in
+  `cli/run.go`), so `vault run` cannot forward it and the job keeps running.
+  Put the timeout inside instead, as in
+  `vivere run -- timeout --foreground --signal=TERM 30m vault run --secret NAME=<reference> -- ./job.sh`,
+  where `vault run` receives `SIGTERM` and forwards it. `--foreground` makes
+  `timeout` signal `vault run` alone rather than its whole process group, so
+  the job receives the signal once.
+- vivere passes the command's exit code back, capped at 255, so `vault run`'s
+  codes reach cron or CI unchanged.
+
 ## Exit codes
 
 The codes are a published interface: a number never changes meaning once
@@ -623,7 +913,7 @@ code; a test holds the two tables to the same codes and meanings.
 | Code | Meaning | Raised by |
 | --- | --- | --- |
 | 0 | Success | every command |
-| 100 | Usage error: unknown command or option, malformed reference, conflicting options, no endpoint, or a malformed endpoint | every command, including a malformed `--limit`, an empty or over-long query, and a name reference whose title is over 200 characters; a write for stdin that is empty or only whitespace, over 64 KiB, not UTF-8, starts with a byte order mark, is a terminal, or is not the shape `vault create` reads, including a field named `Title` |
+| 100 | Usage error: unknown command or option, malformed reference, conflicting options, no endpoint, or a malformed endpoint | every command, including a malformed `--limit`, an empty or over-long query, and a name reference whose title is over 200 characters; a write for stdin that is empty or only whitespace, over 64 KiB, not UTF-8, starts with a byte order mark, is a terminal, or is not the shape `vault create` reads, including a field named `Title`; `vault run` without `--` and a command, or with no `--secret`, a name that is not portable or is given twice, or a name the inherited environment already holds |
 | 101 | Credential failure: no source, more than one source, an empty source, a key file that fails its preconditions, or a credential-store entry that is missing, unreadable, or not a key | every command, before any request, including `--key-credential` and `VAULT_AGENT_KEY_CREDENTIAL` on a platform whose store this release does not read |
 | 102 | Transport failure: connection refused, DNS failure, TLS handshake or certificate failure, timeout | every command |
 | 103 | Transport policy refusal: a plaintext endpoint, or any redirect | every command, before any connection for `http://` |
@@ -636,17 +926,18 @@ code; a test holds the two tables to the same codes and meanings.
 | 110 | Server or protocol failure: 5xx, a 1xx or success status the endpoint does not document, or a response the CLI cannot parse | every command |
 | 111 | Request refused: any other 4xx, including an oversized limit | every command, such as the 400 for `--totp` when an entry's stored seed cannot produce a code, an oversized or invalid `--limit`, `vault list` without `--vault`, and a write the server refuses as invalid, such as an unknown template, a generation constraint outside the policy, or a body over its bound |
 | 112 | Incomplete: the server marked a result truncated where a complete one was required | `vault list` and `vault search` with `--complete`, and every command that takes a reference when the search that resolves a name reference was truncated |
-| 113 | Interactive shell refused as the target | nothing yet: `vault run`, #256 |
-| 114 | Child could not be started: not found or not executable | nothing yet: `vault run`, #256 |
-| 115 | Interrupted before any child was started | every command, on Ctrl+C or `SIGTERM` before anything is written; a write interrupted in flight says it may have been applied |
-| 116 | Delivery to the child failed after it started; the child is terminated | nothing yet: `vault run`, #256 |
-| 117 | Internal error in the CLI; a started child is terminated | every command, including a write error on stdout part way through the output |
+| 113 | Interactive shell refused as the target | `vault run`, before any request, for a shell in a form outside the list under "Interactive shells", or given a script that is not a file it reads as one, unless `--allow-interactive-shell` is given |
+| 114 | Child could not be started: not found or not executable | `vault run`, before any request, for a command not found, not executable, or on Windows a batch file, and for a start the operating system refuses |
+| 115 | Interrupted before any child was started, or as one started, in which case that child was killed and reaped before the CLI exited | every command, on Ctrl+C, `SIGTERM`, Ctrl+Break on Windows, or `SIGQUIT` and `SIGHUP` on Linux and macOS, before anything is written, and `vault run` before its child starts or while it is starting; a write interrupted in flight says it may have been applied |
+| 116 | Delivery to the child failed after it started; the child is terminated | nothing yet: `vault run`'s delivery outside the environment, [vault-cli#3](https://github.com/bergesenlabs/vault-cli/issues/3) |
+| 117 | Internal error in the CLI; a started child is terminated | every command, including a write error on stdout part way through the output; `vault run` after its child started, once the child is killed and reaped |
 | 118 | Version conflict: the server answered 412 to every attempt, because the entry changed between the read a write was built from and the write | every command, by the status alone, though Vault answers 412 only to a write that sent `If-Match`: `vault set`, `vault unset`, and `vault delete` after the write was tried three times, each from a fresh read, with nothing written; any other command after its one request, unretried |
 | 119 to 124 | Reserved: never raised by this release, and kept for new conditions | nothing yet |
-| 125 | The child ran and exited with a status from 100 to 125 | nothing yet: `vault run`, #256 |
+| 125 | The child ran and exited with a status from 100 to 125 | `vault run`, with the child's actual status on stderr; on Windows also for a status whose low byte lies from 100 to 125 |
 
 The checks run in a fixed order, and the first that fails decides the code:
-the command line, and the reference or the query (100), what a write reads
+the command line, and the reference or the query (100), for `vault run` its
+names (100), its command (114), and the shell rule (113), what a write reads
 from stdin (100), the endpoint (100, then 103 for `http://`), the proxy (100), the credential (101), then the
 requests. So the key is read only once the endpoint it would go to is known to
 be HTTPS and the route to it is settled. A command that makes more than one
@@ -744,8 +1035,9 @@ line.
 - Create, change, or delete an entry in the credential store, or prompt for
   one.
 - Put a key, a value, or a response body on stderr.
-- Exit 0 without writing a value, or start writing one before the whole
-  response has been read and parsed. A listing is written only once every
+- Exit 0 without writing a value, except `vault run`, whose status is its
+  child's, or start writing one before the whole response has been read and
+  parsed. A listing is written only once every
   request it needed has been answered.
 - Ask for a second page, raise a limit, or lower one: a truncated result is
   reported as truncated, and an oversized limit as refused.

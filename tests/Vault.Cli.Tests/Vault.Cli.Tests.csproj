@@ -8,11 +8,16 @@
     AllowUnsafeBlocks is there for the LibraryImport source generator, as in
     the CLI: the Windows credential tests write and delete a throwaway
     Credential Manager entry with CredWriteW and CredDeleteW.
+
+    GenerateProgramFile is off because the assembly has an entry point of its
+    own, TestChild.Main: the vault run tests start this assembly as the child
+    process, through the dotnet host, so no other test binary is needed.
   -->
   <PropertyGroup>
     <IsPackable>false</IsPackable>
     <IsTestProject>true</IsTestProject>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <GenerateProgramFile>false</GenerateProgramFile>
   </PropertyGroup>
 
   <ItemGroup>

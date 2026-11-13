@@ -38,7 +38,9 @@ Org runners `linux-1` (`[self-hosted, bergesen-big, Linux]`) and `windows-1` (`[
 
 - Check names: `restore, audit, format, build, test`, `CodeQL`, and `build, test (Windows)`, from the workflow `Pull Request Validation`. Each is one job, no matrix. The first enforces the 85% line-coverage floor over the Linux run only, so Windows-only code counts as uncovered there; the second fails on any CodeQL `security-extended` finding; the third builds and runs the test project on Windows, where the `WindowsFact` tests (Credential Manager, named pipes) run.
 - Wait with `gh run watch <run-id> -R bergesenlabs/vault-cli --exit-status` in the background.
+- The workflow runs on `pull_request` `edited` too, and its concurrency group cancels the run in progress, so editing a pull request's title or body after the push throws that run away and queues a fresh one on the shared runners. Write the body before the first push (`gh pr create --body-file`), and put later notes in a comment, which triggers nothing.
 - Known flakes: none recorded.
+- `vault run`'s tests start a real child: the test assembly itself, through the dotnet host, whose entry point is `TestChild.Main` (so the test project sets `GenerateProgramFile` to false). Those run on both jobs; the ones about signals, `/proc`, execute bits, and symbolic links are `LinuxFact` or `LinuxTheory`, and the `cmd`, `powershell`, batch-file, and `NTSTATUS` ones are `WindowsFact`.
 - `LinuxFact` tests (key-file modes, process signals, a redirected-stdout process run) are skipped on Windows and run only in the Linux job; `WindowsFact` tests are skipped on Linux and run locally on Windows and in the Windows job. The Credential Manager tests write and delete throwaway `vault-cli-test/<guid>` entries and never touch a real one.
 
 ### The deployed environment

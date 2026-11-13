@@ -64,10 +64,18 @@ internal static class Program
     /// and the CLI stays until the child exits. On Windows <c>SIGTERM</c> is
     /// a log-off or a shutdown, after which Windows ends the process as soon
     /// as the handler returns, whatever it asked; there is no SIGHUP handler
-    /// there, because a closing console is the same.
+    /// there, because a closing console is the same. A signal the CLI was
+    /// started with ignored, as <c>nohup</c> ignores <c>SIGHUP</c> and a shell
+    /// ignores <c>SIGINT</c> for a background job, is left ignored, so the
+    /// child inherits that too.
     /// </summary>
     private static PosixSignalRegistration? OnSignal(PosixSignal signal, CliInterrupt interrupt)
     {
+        if (StartedIgnoring(signal))
+        {
+            return null;
+        }
+
         try
         {
             return PosixSignalRegistration.Create(signal, context =>
@@ -80,5 +88,49 @@ internal static class Program
         {
             return null;
         }
+    }
+
+    /// <summary>
+    /// Whether the signal is ignored in this process, read from the
+    /// <c>SigIgn</c> mask Linux publishes, before any handler is installed.
+    /// Elsewhere nothing is read, and the signal is handled.
+    /// </summary>
+    private static bool StartedIgnoring(PosixSignal signal)
+    {
+        int number = signal switch
+        {
+            PosixSignal.SIGHUP => 1,
+            PosixSignal.SIGINT => 2,
+            PosixSignal.SIGQUIT => 3,
+            PosixSignal.SIGTERM => 15,
+            _ => 0,
+        };
+        if (!OperatingSystem.IsLinux() || number == 0)
+        {
+            return false;
+        }
+
+        try
+        {
+            foreach (string line in File.ReadLines("/proc/self/status"))
+            {
+                if (line.StartsWith("SigIgn:", StringComparison.Ordinal))
+                {
+                    ulong mask = ulong.Parse(line["SigIgn:".Length..].Trim(), System.Globalization.NumberStyles.HexNumber, System.Globalization.CultureInfo.InvariantCulture);
+                    return (mask & (1UL << (number - 1))) != 0;
+                }
+            }
+        }
+        catch (IOException)
+        {
+        }
+        catch (UnauthorizedAccessException)
+        {
+        }
+        catch (FormatException)
+        {
+        }
+
+        return false;
     }
 }

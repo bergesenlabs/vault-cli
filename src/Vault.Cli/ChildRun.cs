@@ -31,9 +31,10 @@ internal sealed record RunPlan(
 /// </para>
 /// <para>
 /// Once the child has started, the CLI's only jobs are to pass signals on and
-/// to wait, and it does not exit before the child does, short of a kill it
-/// cannot catch or, on Windows, a closing console, a log-off, or a shutdown,
-/// which end it whatever it asks. A failure the CLI did not
+/// to wait, and it does not exit before the child does on any signal it
+/// handles. A signal it does not handle that ends a process, a kill it cannot
+/// catch, and on Windows a closing console, a log-off, or a shutdown end it
+/// whatever it asks. A failure the CLI did not
 /// anticipate after the start kills the child, waits until it has been
 /// reaped, and exits 117.
 /// </para>

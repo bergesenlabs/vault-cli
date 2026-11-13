@@ -205,6 +205,16 @@ public sealed class RunResolutionTests
         Assert.Equal(Path.Combine(second, "tool"), ChildCommand.ResolvePosix("tool", $"{first}:{second}", work).Path);
         Assert.Equal(Path.Combine(second, "dir-tool"), ChildCommand.ResolvePosix("dir-tool", $"{first}:{second}", work).Path);
         Assert.Equal(Path.Combine(work, "here"), ChildCommand.ResolvePosix("here", $"{first}::{second}", work).Path);
+
+        // An execute bit for the group alone does not let the file's owner
+        // run it, which mode bits read as "some x bit" would miss.
+        string groupOnly = Touch(first, "group-tool");
+        File.SetUnixFileMode(groupOnly, UnixFileMode.UserRead | UnixFileMode.GroupExecute);
+        Executable(Touch(second, "group-tool"));
+        if (System.Environment.UserName != "root")
+        {
+            Assert.Equal(Path.Combine(second, "group-tool"), ChildCommand.ResolvePosix("group-tool", $"{first}:{second}", work).Path);
+        }
         Assert.True(File.Exists(ChildCommand.ResolvePosix("sh", null, work).Path), "No sh on the default PATH.");
 
         CliFailure notExecutable = Assert.Throws<CliFailure>(() => ChildCommand.ResolvePosix("tool", first, work));

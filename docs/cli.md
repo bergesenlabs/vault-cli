@@ -594,7 +594,8 @@ value is written to a file, put on the child's command line, or printed.
 The CLI finds the command itself and starts the file it found. A name with a
 directory part is a path. Any other name is looked up in `PATH`: on Linux and
 macOS in each entry in turn, an empty entry being the working directory,
-passing over files without execute permission; on Windows in each entry, as
+passing over files the kernel says this process may not execute; on Windows
+in each entry, as
 given and then with each `PATHEXT` extension, as PowerShell does, so `python`
 finds `python.exe`. On Windows the working directory is not searched unless
 `PATH` names it, so a `python.exe` dropped beside a script cannot stand in for
@@ -603,7 +604,10 @@ file is refused with 114, because Windows runs it through `cmd.exe`, which
 reads its arguments by quoting rules of its own, so an argument could become
 another command; write `cmd /c deploy.cmd ...` where that is meant (`cmd //c`
 in Git Bash). A command
-that is not found or not executable exits 114 with no child.
+that is not found or not executable exits 114 with no child. One case is
+found only at the start, after the values have been read: a file the kernel
+will not run as it stands, such as a script without a `#!` line, which a shell
+would hand to `sh` and `vault run` reports as 114.
 
 Arguments reach the child exactly. On Windows each is quoted by the C
 runtime's rules, which Python's `sys.argv` and `CommandLineToArgvW` follow, so
@@ -640,14 +644,16 @@ beside each command it applies to.
 
 ### Signals and Ctrl+C
 
-Before the child starts, Ctrl+C, `SIGTERM`, and on Linux and macOS `SIGQUIT`
-and `SIGHUP`, or on Windows Ctrl+Break, stop the run with 115 and no child.
-Once it has started, the CLI waits for the child and does not exit before it.
-On Linux and macOS `SIGTERM` and `SIGHUP` are forwarded to the child, and so
-are `SIGINT` and `SIGQUIT`, except when the CLI is in the foreground process
-group of its terminal: there a Ctrl+C or a Ctrl+Backslash typed at the
-terminal has already reached the child, and a second copy would interrupt the
-child's own handling of the first. On Windows the console sends Ctrl+C and
+The CLI handles four signals: `SIGINT` (Ctrl+C), `SIGTERM`, `SIGQUIT`
+(Ctrl+Break on Windows), and on Linux and macOS `SIGHUP`. Before the child
+starts, each stops the run with 115 and no child. Once it has started, the
+CLI waits for the child and does not exit before it. On Linux and macOS
+`SIGTERM` is forwarded to the child, and so are `SIGINT`, `SIGQUIT`, and
+`SIGHUP`, except when the CLI is in the foreground process group of its
+terminal: there a Ctrl+C, a Ctrl+Backslash, or the terminal's hangup has
+already reached the child, and a second copy would interrupt the child's own
+handling of the first. A signal the CLI was started with ignored, as `nohup`
+ignores `SIGHUP`, stays ignored on Linux, for the CLI and the child alike. On Windows the console sends Ctrl+C and
 Ctrl+Break to every process attached to it, the child included, so the CLI
 only stays until the child exits. A closing console window, a log-off, or a
 shutdown is the exception: Windows ends the CLI as soon as it has been told,
@@ -657,9 +663,9 @@ the same event on its own.
 A signal sent to the CLI's whole process group, as systemd does by default
 and as GNU `timeout` does unless given `--foreground`, reaches the child
 directly and again through the CLI, because the child shares the group. Send
-it to the CLI alone where the child must see it once. A kill the CLI cannot
-catch, `SIGKILL` or the Windows `TerminateProcess`, ends the CLI and leaves
-the child running.
+it to the CLI alone where the child must see it once. Any other signal that
+ends a process, such as `SIGUSR1` or `SIGKILL`, and the Windows
+`TerminateProcess`, ends the CLI at once and leaves the child running.
 
 ### Exit status
 

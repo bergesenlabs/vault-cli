@@ -236,11 +236,17 @@ internal static partial class ChildCommand
             return (Directory.Exists(canonical) ? Candidate.NotExecutable : Candidate.Missing, null);
         }
 
-        const UnixFileMode anyExecute = UnixFileMode.UserExecute | UnixFileMode.GroupExecute | UnixFileMode.OtherExecute;
-        return (File.GetUnixFileMode(canonical) & anyExecute) != 0
+        // access(2) asks the kernel whether this process may execute the
+        // file, which owner, group, and mode bits alone do not settle: a
+        // noexec mount, or another user's file with only its owner's bit.
+        const int executeOk = 1;
+        return Access(canonical, executeOk) == 0
             ? (Candidate.Executable, canonical)
             : (Candidate.NotExecutable, null);
     }
+
+    [LibraryImport(LibC, EntryPoint = "access", StringMarshalling = StringMarshalling.Utf8)]
+    private static partial int Access(string path, int mode);
 
     [UnsupportedOSPlatform("windows")]
     private static string? RealPath(string path)

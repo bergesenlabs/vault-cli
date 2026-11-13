@@ -148,7 +148,11 @@ internal static class InteractiveShell
     /// string, and an operand is a script. <c>-o</c> and <c>-O</c> take the
     /// next argument, as do bash's <c>--rcfile</c> and <c>--init-file</c>,
     /// zsh's <c>--emulate</c>, and mksh's <c>-T</c>, which names a terminal to
-    /// be interactive on.
+    /// be interactive on. An option named in words, as <c>-o name</c> or
+    /// <c>--name</c>, is interactive when the name is one of zsh's and yash's
+    /// for <c>-i</c> or <c>-s</c> (compared as zsh compares them: without case,
+    /// <c>_</c>, or <c>-</c>), and any other long option the rule does not know
+    /// is refused, because one of those shells may read it as either.
     /// </summary>
     private static bool IsInteractivePosix(IReadOnlyList<string> arguments, string shell)
     {
@@ -169,14 +173,15 @@ internal static class InteractiveShell
                 string name = argument.Split('=', 2)[0];
                 switch (name)
                 {
-                    case "--interactive":
-                        return true;
                     case "--rcfile" or "--init-file" or "--emulate":
                         index += argument.Contains('=', StringComparison.Ordinal) ? 1 : 2;
                         continue;
-                    default:
+                    case "--norc" or "--noprofile" or "--login" or "--posix" or "--restricted" or "--verbose"
+                        or "--noediting" or "--debugger":
                         index++;
                         continue;
+                    default:
+                        return true;
                 }
             }
 
@@ -194,13 +199,34 @@ internal static class InteractiveShell
                 }
 
                 command |= argument[0] == '-' && flag == 'c';
-                values += flag is 'o' or 'O' || (terminalOption && flag == 'T') ? 1 : 0;
+                if (flag is 'o' or 'O' || (terminalOption && flag == 'T'))
+                {
+                    int value = index + 1 + values;
+                    if (argument[0] == '-' && flag == 'o' && value < arguments.Count && NamesInteractive(arguments[value]))
+                    {
+                        return true;
+                    }
+
+                    values++;
+                }
             }
 
             index += 1 + values;
         }
 
         return !command && index >= arguments.Count;
+    }
+
+    /// <summary>
+    /// Whether an option name, as zsh compares names, turns on reading
+    /// commands interactively or from stdin.
+    /// </summary>
+    private static bool NamesInteractive(string name)
+    {
+        string normalized = name.Replace("_", string.Empty, StringComparison.Ordinal)
+            .Replace("-", string.Empty, StringComparison.Ordinal)
+            .ToLowerInvariant();
+        return normalized is "interactive" or "shinstdin" or "stdin";
     }
 
     /// <summary>

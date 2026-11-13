@@ -58,6 +58,8 @@ internal static class TestChild
 
         if (OperatingSystem.IsLinux())
         {
+            string ignored = File.ReadLines("/proc/self/status").First(line => line.StartsWith("SigIgn:", StringComparison.Ordinal));
+            lines.Append("sigign ").Append(ignored["SigIgn:".Length..].Trim()).Append('\n');
             foreach (string variable in Encoding.UTF8.GetString(File.ReadAllBytes("/proc/self/environ"))
                 .Split('\0', StringSplitOptions.RemoveEmptyEntries))
             {
@@ -128,7 +130,8 @@ internal sealed record ChildReport(
     IReadOnlyList<string> Arguments,
     IReadOnlyDictionary<string, string> Environment,
     IReadOnlyDictionary<string, string> ProcEnvironment,
-    IReadOnlyList<string> Events)
+    IReadOnlyList<string> Events,
+    string? IgnoredSignals = null)
 {
     public static ChildReport? Read(string path)
     {
@@ -142,6 +145,7 @@ internal sealed record ChildReport(
         Dictionary<string, string> environment = new(ChildEnvironment.PlatformNames);
         Dictionary<string, string> proc = new(StringComparer.Ordinal);
         List<string> events = [];
+        string? ignored = null;
         // Read while the child may still be appending: on Windows a reader
         // that does not share write access fails, and fails the child's
         // next append, so both sides would see a broken report.
@@ -169,6 +173,9 @@ internal sealed record ChildReport(
                 case "env":
                     environment[TestChild.Decode(parts[1])] = TestChild.Decode(parts[2]);
                     break;
+                case "sigign":
+                    ignored = parts[1];
+                    break;
                 case "proc":
                     proc[TestChild.Decode(parts[1])] = TestChild.Decode(parts[2]);
                     break;
@@ -178,6 +185,6 @@ internal sealed record ChildReport(
             }
         }
 
-        return new ChildReport(processId, arguments, environment, proc, events);
+        return new ChildReport(processId, arguments, environment, proc, events, ignored);
     }
 }

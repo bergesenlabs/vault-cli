@@ -315,6 +315,60 @@ public sealed class ProcessTests
     }
 
     /// <summary>
+    /// Started with <c>SIGHUP</c> ignored, as <c>nohup</c> starts it, the CLI
+    /// leaves it ignored: a hangup sent to it neither ends it nor reaches the
+    /// child, which inherits the ignored disposition, and a later
+    /// <c>SIGTERM</c> is still forwarded.
+    /// </summary>
+    [LinuxFact]
+    public async Task AnIgnoredHangupStaysIgnored()
+    {
+        await using TrustedOrigin origin = await TrustedOrigin.StartAsync("nohup-value");
+        using RunHarness files = new();
+        Dictionary<string, string> environment = new(origin.Environment, StringComparer.Ordinal)
+        {
+            [TestChild.ReportVariable] = files.ReportPath,
+            [TestChild.WaitVariable] = "1",
+            [TestChild.ExitVariable] = "7",
+        };
+
+        ProcessRun run = await ProcessRun.StartAsync(
+            environment,
+            ["-c", "trap '' HUP; exec \"$0\" \"$@\"", RunHarness.DotnetHost(), Path.Combine(AppContext.BaseDirectory, "vault.dll"),
+                "run", "--secret", $"DB_PASSWORD={CliHarness.EntryId:D}/Password", "--", .. RunHarness.Child()],
+            launcher: "sh",
+            hostless: true,
+            whileRunning: async process =>
+            {
+                Stopwatch waited = Stopwatch.StartNew();
+                while (ChildReport.Read(files.ReportPath)?.Events.Contains("ready") != true
+                    && waited.Elapsed < TimeSpan.FromSeconds(30))
+                {
+                    await Task.Delay(50);
+                }
+
+                string id = process.Id.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                using (Process hangup = Process.Start("kill", ["-HUP", id])!)
+                {
+                    await hangup.WaitForExitAsync();
+                }
+
+                await Task.Delay(1500);
+                Assert.False(process.HasExited, "A hangup the CLI was started ignoring ended it.");
+                using Process term = Process.Start("kill", ["-TERM", id])!;
+                await term.WaitForExitAsync();
+            });
+
+        Assert.True(run.ExitCode == 7, run.Stderr);
+        ChildReport child = ChildReport.Read(files.ReportPath)!;
+        Assert.Equal(["ready", "signal SIGTERM"], child.Events);
+        string mask = child.IgnoredSignals!;
+        Assert.True(
+            (ulong.Parse(mask, System.Globalization.NumberStyles.HexNumber, System.Globalization.CultureInfo.InvariantCulture) & 1) != 0,
+            "The child did not inherit SIGHUP ignored: SigIgn " + mask);
+    }
+
+    /// <summary>
     /// Every signal the CLI handles, sent while <c>vault run</c> is still
     /// waiting on a server that never answers, exits 115 and starts no child.
     /// </summary>
@@ -464,7 +518,8 @@ public sealed class ProcessTests
             Dictionary<string, string> environment,
             string[] arguments,
             Func<Process, Task>? whileRunning = null,
-            string? launcher = null)
+            string? launcher = null,
+            bool hostless = false)
         {
             using TemporaryDirectory temporary = new();
             ProcessStartInfo start = new(launcher ?? DotnetHost())
@@ -473,14 +528,19 @@ public sealed class ProcessTests
                 RedirectStandardError = true,
                 UseShellExecute = false,
             };
-            if (launcher is not null)
+            if (launcher is not null && !hostless)
             {
                 // A launcher that execs the CLI in place, such as setsid,
                 // so the process the test signals is the CLI itself.
                 start.ArgumentList.Add(DotnetHost());
             }
 
-            start.ArgumentList.Add(Path.Combine(AppContext.BaseDirectory, "vault.dll"));
+            if (!hostless)
+            {
+                // Hostless: the arguments start the CLI themselves, as a
+                // shell that execs it does.
+                start.ArgumentList.Add(Path.Combine(AppContext.BaseDirectory, "vault.dll"));
+            }
             foreach (string argument in arguments)
             {
                 start.ArgumentList.Add(argument);

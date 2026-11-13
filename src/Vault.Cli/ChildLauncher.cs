@@ -63,10 +63,10 @@ internal abstract class ChildProcess : IDisposable
 /// the CLI's terminal, pipes, and files.
 /// </para>
 /// <para>
-/// Forwarding: on POSIX, <c>SIGTERM</c> and <c>SIGHUP</c> are always sent
-/// on, and so are <c>SIGINT</c> and <c>SIGQUIT</c> unless the CLI is in the
-/// foreground process group of its controlling terminal. There, a Ctrl+C or
-/// a Ctrl+Backslash typed at the terminal has already reached the child,
+/// Forwarding: on POSIX, <c>SIGTERM</c> is always sent on, and so are
+/// <c>SIGINT</c>, <c>SIGQUIT</c>, and <c>SIGHUP</c> unless the CLI is in the
+/// foreground process group of its controlling terminal. There, a Ctrl+C, a
+/// Ctrl+Backslash, or the terminal's hangup has already reached the child,
 /// which shares that group, and a second copy would land in the child's own
 /// handler for the first. On Windows the console delivers Ctrl+C and
 /// Ctrl+Break to every process attached to it, the child included, so
@@ -174,7 +174,7 @@ internal sealed partial class ProcessChildLauncher : ChildLauncher
     /// </summary>
     private static bool FromTerminal(PosixSignal signal)
     {
-        return signal is PosixSignal.SIGINT or PosixSignal.SIGQUIT;
+        return signal is PosixSignal.SIGINT or PosixSignal.SIGQUIT or PosixSignal.SIGHUP;
     }
 
     private sealed class ProcessChild(Process process) : ChildProcess

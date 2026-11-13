@@ -494,11 +494,13 @@ public sealed class RunCommandTests
     }
 
     /// <summary>
-    /// The launcher's own forwarding, on a real child. On Linux a test host
-    /// has no controlling terminal, so <c>SIGTERM</c> and <c>SIGINT</c> are
-    /// both sent on and the child records each. On Windows nothing is sent,
-    /// because the console delivers Ctrl+C itself, so the child is still
-    /// waiting until it is killed.
+    /// The launcher's own forwarding, on a real child, both ways. On Linux
+    /// <c>SIGTERM</c> is always sent on and the child records it, and so are
+    /// <c>SIGINT</c>, <c>SIGQUIT</c>, and <c>SIGHUP</c> unless this test host
+    /// is in a terminal's foreground group, as the CI runner is, where they
+    /// are the terminal's and nothing is sent. On Windows nothing is ever
+    /// sent, because the console delivers Ctrl+C itself. Where nothing is
+    /// sent the child is still waiting, unsignalled, until it is killed.
     /// </summary>
     [Theory]
     [InlineData(PosixSignal.SIGTERM, "signal SIGTERM")]
@@ -507,13 +509,6 @@ public sealed class RunCommandTests
     [InlineData(PosixSignal.SIGHUP, "signal SIGHUP")]
     public async Task TheLauncherForwardsASignalOnPosixOnly(PosixSignal signal, string recorded)
     {
-        if (signal is PosixSignal.SIGINT or PosixSignal.SIGQUIT && TerminalProbe.InForeground())
-        {
-            // In the foreground of a terminal, as a runner started from one
-            // may be, these are the terminal's to deliver and are not
-            // forwarded; ProcessTests holds that case and the other.
-            return;
-        }
 
         using RunHarness harness = new();
         Dictionary<string, string> environment = harness.ParentEnvironment(
@@ -530,7 +525,9 @@ public sealed class RunCommandTests
 
         Assert.Contains("ready", ChildReport.Read(harness.ReportPath)!.Events);
         child.Forward(signal);
-        if (OperatingSystem.IsWindows())
+        bool terminalOwnsIt = signal is PosixSignal.SIGINT or PosixSignal.SIGQUIT or PosixSignal.SIGHUP
+            && TerminalProbe.InForeground();
+        if (OperatingSystem.IsWindows() || terminalOwnsIt)
         {
             await Task.Delay(500);
             child.TerminateAndWait();

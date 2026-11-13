@@ -12,7 +12,16 @@ name: Release
 # and attaches to its release. Nothing here is reachable from a pull request,
 # and ReleasePipelineTests holds that, along with the permissions each job
 # gets and the runner every job uses. The checks each step makes are in
-# .github/scripts/release.py, where ReleaseScriptTests exercise them.
+# .github/scripts/release.py, where ReleaseScriptTests exercise them, except
+# the built binary's --version stamp, which ReleasePipelineTests pins here.
+#
+# Every job runs on linux-1 as the runner account every private repository in
+# the organization shares, so a job from another repository is not isolated
+# from this one: ADR 0015's note of 2026-11-13, "The release runner", records
+# that exposure. The build closes the routes a step can close (its own HOME,
+# package cache, and NuGet sources; no MSBuild response or targets file from
+# above the checkout; isolated Python; no global git configuration) and the
+# rest is the recorded exposure.
 on:
   push:
     tags:
@@ -71,11 +80,9 @@ jobs:
         run: |
           set -euo pipefail
           commit="$(git rev-parse HEAD)"
-          if [[ -n "$PUSHED_COMMIT" && "$PUSHED_COMMIT" != "$commit" ]]; then
-            echo "::error::The push named ${PUSHED_COMMIT} but the checkout is at ${commit}." >&2
-            exit 1
-          fi
-          python3 -I .github/scripts/release.py source --tag "$RELEASE_TAG" --commit "$commit" --pristine
+          pushed=()
+          if [[ -n "$PUSHED_COMMIT" ]]; then pushed=(--pushed "$PUSHED_COMMIT"); fi
+          python3 -I .github/scripts/release.py source --tag "$RELEASE_TAG" --commit "$commit" --pristine "${pushed[@]}"
           echo "commit=${commit}" >> "$GITHUB_OUTPUT"
 
       - name: Check the native AOT toolchain
@@ -88,14 +95,23 @@ jobs:
         with:
           global-json-file: global.json
 
-      # A package cache of this job's own: the default one is shared with
-      # every job the runner account runs, and locked restore checks a
+      # A home and a package cache of this job's own: the runner account's are
+      # shared with every job it runs, they hold the user NuGet.Config and
+      # MSBuild's user extension imports, and locked restore checks a
       # package's recorded hash, not the extracted files a build executes.
       - name: Build twice and verify the builds are identical
         env:
           VERSION: ${{ steps.tag.outputs.version }}
+          HOME: ${{ runner.temp }}/build-home
+          XDG_DATA_HOME: ${{ runner.temp }}/build-home/.local/share
+          XDG_CONFIG_HOME: ${{ runner.temp }}/build-home/.config
+          DOTNET_CLI_HOME: ${{ runner.temp }}/build-home
           NUGET_PACKAGES: ${{ runner.temp }}/nuget-packages
-        run: bash .github/scripts/build-binaries.sh "$VERSION" "$RUNNER_TEMP/vault-cli-build"
+        run: |
+          set -euo pipefail
+          rm -rf "$HOME" "$NUGET_PACKAGES"
+          mkdir -p "$HOME" "$XDG_DATA_HOME" "$XDG_CONFIG_HOME"
+          bash .github/scripts/build-binaries.sh "$VERSION" "$RUNNER_TEMP/vault-cli-build"
 
       # Nothing left in the working tree was compiled in, and the tag has not
       # moved while the builds ran.

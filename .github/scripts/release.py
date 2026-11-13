@@ -2,7 +2,8 @@
 """The release workflow's guards, and the one code path that creates a release.
 
 `.github/workflows/release.yml` calls each subcommand as one step, so a step
-that fails names the check that stopped the release. Every check is here
+that fails names the check that stopped the release. Every check but the
+binary's `--version` stamp, which runs the built binary in the workflow, is here
 rather than inline in the workflow so that `ReleaseScriptTests` can run it
 against planted inputs: a moved tag, a dirty tree, a missing toolchain, a
 symbol file beside a binary, a token inside one, and a release missing an
@@ -158,10 +159,13 @@ def command_toolchain(_: argparse.Namespace) -> None:
 
 
 def git(*arguments: str) -> str:
-    # Only the repository's own configuration counts: a global or system
-    # setting such as core.fsmonitor could otherwise answer `git status`.
+    # No global or system configuration, and no file system monitor or
+    # untracked cache, can answer `git status` in place of the tree itself.
+    # The repository's own .git/config still applies; on a shared runner that
+    # is part of the exposure ADR 0015 records, not something a step can close.
     environment = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
-    result = subprocess.run(["git", *arguments], capture_output=True, text=True, check=False, env=environment)
+    command = ["git", "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false", *arguments]
+    result = subprocess.run(command, capture_output=True, text=True, check=False, env=environment)
     if result.returncode != 0:
         fail(f"git {' '.join(arguments)} failed: {result.stderr.strip()}")
     return result.stdout
@@ -192,6 +196,9 @@ def command_source(args: argparse.Namespace) -> None:
         fail(f"'{args.tag}' is not a release tag")
     if not COMMIT.fullmatch(args.commit or ""):
         fail(f"'{args.commit}' is not a full commit id")
+
+    if args.pushed is not None and args.pushed != args.commit:
+        fail(f"the tag push named {args.pushed} but the checkout of {args.tag} is at {args.commit}")
 
     head = git("rev-parse", "HEAD").strip()
     if head != args.commit:
@@ -425,6 +432,7 @@ def main(argv: list[str]) -> int:
     source.add_argument("--tag", required=True)
     source.add_argument("--commit", required=True)
     source.add_argument("--pristine", action="store_true", help="also refuse ignored files")
+    source.add_argument("--pushed", help="the commit a tag push named, which must be --commit")
     source.set_defaults(run=command_source)
 
     inspect = commands.add_parser("inspect")

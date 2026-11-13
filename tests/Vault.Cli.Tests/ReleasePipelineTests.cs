@@ -118,11 +118,14 @@ public sealed partial class ReleasePipelineTests
     }
 
     /// <summary>
-    /// The build reads nothing another job on the shared runner could have
-    /// planted: its own package cache, nuget.org as the only source, no
-    /// <c>Directory.Build.targets</c> from above the checkout, and the release
-    /// script run in Python's isolated mode, so no user site-packages load
-    /// into a job that can write the release.
+    /// The build closes the routes a step can close to inputs another job on
+    /// the shared runner account could plant: a home of its own (so no user
+    /// NuGet.Config and no MSBuild user extension imports), its own package
+    /// cache, nuget.org as the only source with no fallback folders, no
+    /// <c>Directory.Build.targets</c> or <c>Directory.Build.rsp</c> from above
+    /// the checkout, and the release script in Python's isolated mode. The
+    /// account itself is shared, which ADR 0015 records as an accepted
+    /// exposure; no step can close that.
     /// </summary>
     [Fact]
     public void TheBuildReadsNoInputFromOutsideTheCheckout()
@@ -130,20 +133,46 @@ public sealed partial class ReleasePipelineTests
         string[] build = Jobs(Release)["build"];
         int step = Array.FindIndex(build, line => line.Contains("build-binaries.sh", StringComparison.Ordinal));
         int name = Array.FindLastIndex(build, step, line => line.TrimStart().StartsWith("- name:", StringComparison.Ordinal));
-        Assert.Contains(build[name..step], line => line.Trim() == "NUGET_PACKAGES: ${{ runner.temp }}/nuget-packages");
+        string[] environment = [.. build[name..step].Select(line => line.Trim())];
+        Assert.Contains("NUGET_PACKAGES: ${{ runner.temp }}/nuget-packages", environment);
+        Assert.Contains("HOME: ${{ runner.temp }}/build-home", environment);
+        Assert.Contains("DOTNET_CLI_HOME: ${{ runner.temp }}/build-home", environment);
+        Assert.Contains("XDG_DATA_HOME: ${{ runner.temp }}/build-home/.local/share", environment);
+        Assert.Contains("XDG_CONFIG_HOME: ${{ runner.temp }}/build-home/.config", environment);
 
         string[] calls = [.. Lines(Release).Where(line => line.Contains("release.py", StringComparison.Ordinal) && !line.TrimStart().StartsWith("--", StringComparison.Ordinal))];
         Assert.NotEmpty(calls);
         Assert.All(calls, line => Assert.Contains("python3 -I .github/scripts/release.py", line, StringComparison.Ordinal));
 
         string config = RepositoryFiles.ReadAllText("nuget.config");
-        Assert.Contains("<clear />", config, StringComparison.Ordinal);
+        Assert.Equal(2, ClearElement().Count(config));
+        Assert.Contains("<fallbackPackageFolders>", config, StringComparison.Ordinal);
         Assert.Single(SourceEntry().Matches(config));
         Assert.Contains("<add key=\"nuget.org\" value=\"https://api.nuget.org/v3/index.json\" />", config, StringComparison.Ordinal);
         Assert.Contains("<package pattern=\"*\" />", config, StringComparison.Ordinal);
 
         string targets = RepositoryFiles.ReadAllText("Directory.Build.targets");
         Assert.Equal("<Project></Project>", CommentOrSpace().Replace(targets, string.Empty));
+
+        string[] response = RepositoryFiles.ReadAllText("Directory.Build.rsp").ReplaceLineEndings("\n").Split('\n');
+        Assert.All(response, line => Assert.True(line.Length == 0 || line.StartsWith('#'), $"Directory.Build.rsp adds '{line}'."));
+    }
+
+    /// <summary>
+    /// The binary the release stages reports the version it was stamped with,
+    /// and a tag push's commit is handed to the source guard, which refuses a
+    /// checkout at any other.
+    /// </summary>
+    [Fact]
+    public void TheStampAndThePushedCommitAreChecked()
+    {
+        string[] build = Jobs(Release)["build"];
+
+        Assert.Contains(build, line => line.Trim() == "reported=\"$(\"$staged/$linux\" --version)\"");
+        Assert.Contains(build, line => line.Trim() == "if [[ \"$reported\" != \"vault ${VERSION}\" ]]; then");
+        Assert.Contains(build, line => line.Trim() == "PUSHED_COMMIT: ${{ github.event_name == 'push' && github.sha || '' }}");
+        Assert.Contains(build, line => line.Trim() == "if [[ -n \"$PUSHED_COMMIT\" ]]; then pushed=(--pushed \"$PUSHED_COMMIT\"); fi");
+        Assert.Contains(build, line => line.Contains("--pristine \"${pushed[@]}\"", StringComparison.Ordinal));
     }
 
     /// <summary>
@@ -300,6 +329,9 @@ public sealed partial class ReleasePipelineTests
     [GeneratedRegex(@"f""\{api_base\(\)\}/releases"",\s*method=""POST""")]
     private static partial Regex ReleaseCreation();
 
+    [GeneratedRegex(@"<clear />")]
+    private static partial Regex ClearElement();
+
     [GeneratedRegex(@"<add key=")]
     private static partial Regex SourceEntry();
 
@@ -312,7 +344,10 @@ public sealed partial class ReleasePipelineTests
     private static IEnumerable<string> Workflows()
     {
         string directory = Path.Combine(RepositoryFiles.Root, ".github", "workflows");
-        string[] files = [.. Directory.EnumerateFiles(directory, "*.yml").Order(StringComparer.Ordinal)];
+        string[] files = [.. Directory.EnumerateFiles(directory).Order(StringComparer.Ordinal)];
+        Assert.All(files, file => Assert.True(
+            file.EndsWith(".yml", StringComparison.Ordinal) || file.EndsWith(".yaml", StringComparison.Ordinal),
+            $"{file} is not a workflow, and nothing here reads it."));
         Assert.Contains(files, file => file.EndsWith("release.yml", StringComparison.Ordinal));
         return files.Select(file => ".github/workflows/" + Path.GetFileName(file));
     }

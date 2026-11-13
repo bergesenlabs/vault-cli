@@ -1,9 +1,8 @@
 #!/usr/bin/env bash
-# Builds both release targets twice from the checked-out commit, each round
-# from a clean bin/ and obj/, and fails on any byte of difference between the
-# rounds (ADR 0015, "Packaging and distribution": what ships must be
-# reproducible, and if it cannot be, that reopens the decision rather than
-# shipping it).
+# Builds both release targets twice from the checked-out commit and fails on
+# any byte of difference between the rounds (ADR 0015, "Packaging and
+# distribution": what ships must be reproducible, and if it cannot be, that
+# reopens the decision rather than shipping it).
 #
 #   build-binaries.sh VERSION OUTPUT
 #
@@ -11,6 +10,13 @@
 # `vault --version` and the user agent name the release. OUTPUT receives
 # first/<rid>/ and second/<rid>/; keep it outside the checkout, so the tree
 # stays clean for the guard that runs after this.
+#
+# The rounds differ in everything a rebuild elsewhere would differ in except
+# the toolchain: the first builds in this checkout with the package cache the
+# environment names, the second in a separate worktree of the same commit
+# under OUTPUT, with a package cache of its own. Each starts from no bin/ or
+# obj/. So output that depends on the checkout's path or the cache's location
+# fails here rather than in somebody's attempt to reproduce a release.
 #
 # The targets' settings live in src/Vault.Cli/Vault.Cli.csproj, keyed on the
 # runtime identifier: linux-x64 is native AOT, win-x64 the self-contained
@@ -38,17 +44,28 @@ publish() {
     -p:Version="$version" \
     -p:ContinuousIntegrationBuild=true \
     -p:RestoreLockedMode=true
+  rm -rf src/Vault.Cli/bin src/Vault.Cli/obj
 }
 
+git worktree prune
 rm -rf "$output"
-for round in first second; do
-  for rid in "${targets[@]}"; do
-    echo "::group::${round} build, ${rid}"
-    publish "$rid" "${output}/${round}/${rid}"
-    echo "::endgroup::"
-  done
+mkdir -p "$output"
+output="$(cd "$output" && pwd)"
+tree="${output}/tree"
+git worktree add --quiet --detach "$tree" HEAD
+trap 'git worktree remove --force "$tree" >/dev/null 2>&1 || true' EXIT
+
+for rid in "${targets[@]}"; do
+  echo "::group::first build, ${rid}, in $(pwd)"
+  publish "$rid" "${output}/first/${rid}"
+  echo "::endgroup::"
 done
-rm -rf src/Vault.Cli/bin src/Vault.Cli/obj
+
+for rid in "${targets[@]}"; do
+  echo "::group::second build, ${rid}, in ${tree}"
+  (cd "$tree" && NUGET_PACKAGES="${output}/nuget-second" publish "$rid" "${output}/second/${rid}")
+  echo "::endgroup::"
+done
 
 status=0
 for rid in "${targets[@]}"; do

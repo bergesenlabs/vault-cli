@@ -1,0 +1,3 @@
+# Empty on purpose. MSBuild reads the first Directory.Build.rsp it finds
+# walking up from the project, so this one stops it adding switches from a
+# file in a parent of the checkout, such as a shared runner's work directory.

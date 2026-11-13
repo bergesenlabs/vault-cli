@@ -176,6 +176,46 @@ public sealed class ReleaseScriptTests
         Assert.Contains($"tag {Tag} does not exist", run.Stderr, StringComparison.Ordinal);
     }
 
+    /// <summary>
+    /// A tag push names the commit it pushed, and a checkout of the tag at
+    /// any other commit fails before anything else is checked.
+    /// </summary>
+    [ReleaseScriptFact]
+    public void APushedCommitThatIsNotTheCheckoutFailsTheSourceGuard()
+    {
+        using GitFixture git = new();
+
+        ScriptRun matching = git.Source(git.Tagged, git.Tagged, "--pushed", git.Tagged);
+        ScriptRun other = git.Source(git.Tagged, git.Tagged, "--pushed", git.Later);
+
+        Assert.Equal(0, matching.ExitCode);
+        Assert.Equal(1, other.ExitCode);
+        Assert.Contains($"the tag push named {git.Later} but the checkout of {Tag} is at {git.Tagged}", other.Stderr, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// A global git configuration another job on the runner could write, here
+    /// one whose excludes file hides every planted file, does not reach the
+    /// guard: the planted file still fails it.
+    /// </summary>
+    [ReleaseScriptFact]
+    public void AGlobalGitConfigurationCannotHideAPlantedFile()
+    {
+        using GitFixture git = new();
+        using ScratchDirectory home = new();
+        string excludes = home.Write("excludes", "*.cs\n"u8.ToArray());
+        home.Write(".gitconfig", Encoding.UTF8.GetBytes($"[core]\n\texcludesFile = {excludes.Replace('\\', '/')}\n"));
+        git.Environment["HOME"] = home.Path;
+        git.Environment["USERPROFILE"] = home.Path;
+        git.Environment["XDG_CONFIG_HOME"] = home.Path;
+        git.Directory.Write("src/Planted.cs", "class Planted { }"u8.ToArray());
+
+        ScriptRun run = git.Source(git.Tagged, git.Tagged);
+
+        Assert.Equal(1, run.ExitCode);
+        Assert.Contains("src/Planted.cs", run.Stderr, StringComparison.Ordinal);
+    }
+
     [ReleaseScriptFact]
     public void AnAbbreviatedCommitIsRefusedByTheSourceGuard()
     {
@@ -609,11 +649,20 @@ public sealed class ReleaseScriptTests
                 ApiDirectory.Write($"repos/{Repository}/commits/refs/tags/{Tag}", Encoding.ASCII.GetBytes(tagOnGitHub));
             }
 
+            Dictionary<string, string?> environment = Api(ApiDirectory.Path);
+            foreach ((string name, string? value) in Environment)
+            {
+                environment[name] = value;
+            }
+
             return ReleaseScript.Run(
                 Directory.Path,
-                Api(ApiDirectory.Path),
+                environment,
                 ["source", "--tag", Tag, "--commit", expected, .. options]);
         }
+
+        /// <summary>Variables added to the guard's environment.</summary>
+        public Dictionary<string, string?> Environment { get; } = new(StringComparer.Ordinal);
 
         public void Dispose()
         {

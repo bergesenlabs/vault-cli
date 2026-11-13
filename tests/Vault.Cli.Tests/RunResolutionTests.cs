@@ -47,8 +47,9 @@ public sealed class RunResolutionTests
 
             Assert.True(run.ExitCode == 113, $"{command}: exited {run.ExitCode}. {run.Stderr}");
             Assert.Equal(
-                "vault: the command is the shell bash with nothing to run, so it would read commands from a"
-                    + " terminal or stdin and hold the values for every one; give it a script or a command, or pass"
+                "vault: the command is the shell bash in a form vault run does not allow, which could read"
+                    + " commands from a terminal or stdin and hold the values for every one; give it -c and a"
+                    + " command, or a script, as docs/cli.md lists under \"Interactive shells\", or pass"
                     + " --allow-interactive-shell\n",
                 run.Stderr);
         }
@@ -99,10 +100,10 @@ public sealed class RunResolutionTests
             ["powershell", "-NoProfile", "-Command", "exit $env:DB_PASSWORD.Length"]);
 
         Assert.Equal(113, cmd.ExitCode);
-        Assert.Contains("the shell cmd with nothing to run", cmd.Stderr, StringComparison.Ordinal);
+        Assert.Contains("the shell cmd in a form vault run does not allow", cmd.Stderr, StringComparison.Ordinal);
         Assert.Equal(113, cmdStays.ExitCode);
         Assert.Equal(113, powershell.ExitCode);
-        Assert.Contains("the shell powershell with nothing to run", powershell.Stderr, StringComparison.Ordinal);
+        Assert.Contains("the shell powershell in a form vault run does not allow", powershell.Stderr, StringComparison.Ordinal);
         Assert.Equal(3, cmdRuns.ExitCode);
         Assert.Equal(RunHarness.Value.Length, powershellRuns.ExitCode);
     }

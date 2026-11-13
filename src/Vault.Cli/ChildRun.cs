@@ -89,8 +89,9 @@ internal static class ChildRun
         {
             throw new CliFailure(
                 CliExitCode.InteractiveShellRefused,
-                $"the command is the shell {shell} with nothing to run, so it would read commands from a terminal"
-                    + $" or stdin and hold the values for every one; give it a script or a command, or pass"
+                $"the command is the shell {shell} in a form vault run does not allow, which could read commands"
+                    + $" from a terminal or stdin and hold the values for every one; give it -c and a command, or a"
+                    + $" script, as docs/cli.md lists under \"Interactive shells\", or pass"
                     + $" {CliArguments.AllowInteractiveShellOption}");
         }
 

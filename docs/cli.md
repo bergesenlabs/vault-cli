@@ -631,9 +631,14 @@ path into a Windows path, so `cmd /c` arrives as `cmd C:/`; there write
 
 ### Interactive shells
 
-A shell with nothing to run is refused with 113, because it would read
-commands from a terminal or stdin and hold the values for every one of them
-and for its history. The decision is made on the file found, and on that file
+A shell that would read commands from a terminal or stdin is refused with
+113, because it would hold the values for every one of them and for its
+history. So a shell runs only in a few forms that run a command or a script
+and exit, listed below, and every other form is refused with 113, including
+many that would in fact run and exit. The rule is a list of what is allowed
+rather than of what is interactive, because each shell reads its options its
+own way, and a rule that read them was got past in four review rounds by a
+spelling one shell understood differently. The decision is made on the file found, and on that file
 with its links resolved, so neither a symbolic link with another name nor a path
 through `..` gets around it; a hard link or a renamed copy does, because
 nothing about it names a shell. These are shells: `sh`, `bash`, `rbash`, `dash`,
@@ -643,12 +648,23 @@ nothing about it names a shell. These are shells: `sh`, `bash`, `rbash`, `dash`,
 compared without case and without its `.exe`, so Git Bash's `bash.exe` and
 `sh.exe` are shells too.
 
-| Shell | Refused | Runs |
+| Shell | Runs only as | Then |
 | --- | --- | --- |
-| POSIX shells | no operand, `-i`, `-s` | `-c '<command>'`, a script path |
-| `fish`, `nu`, `xonsh`, `elvish` | anything else, since several of their options take a value and then stay | `-c <command>` (`--command`, `--commands`) first, or a script path first |
-| `cmd` | no `/c` or `/r`, or `/k` before it | `/c <command>` |
-| `pwsh`, `powershell` | no command or file, `-NoExit`, `-Interactive`, `-Command -`, `-File -` | `-Command <command>`, `-File <script>`, `-EncodedCommand <text>`, a script path |
+| POSIX shells, BusyBox `sh` and `ash` | optional leading options, each its own argument: a `-` cluster of `e`, `u`, `x`, and `v` only (`-e`, `-eux`), or `-o` or `+o` followed by `errexit`, `nounset`, `pipefail`, `xtrace`, or `verbose`, spelled exactly | `-c` and a command, or a script path, optionally after `--` |
+| `fish`, `nu`, `xonsh`, `elvish` | nothing before | `-c` and a command, or a script path |
+| `cmd` | optional `/d`, `/q`, `/s`, `/a`, `/u`, `/e:on`, `/e:off`, `/v:on`, `/v:off`, `/f:on`, `/f:off`, each its own argument, without case | `/c` or `/r` as its own argument, then the command |
+| `pwsh`, `powershell` | optional `-NoProfile` (`-nop`), `-NonInteractive` (`-noni`), `-NoLogo` (`-nol`), and `-ExecutionPolicy` (`-ep`, `-ex`) with its value, without case | `-Command` (`-c`) or `-File` (`-f`) with a value other than `-`, or a script path |
+
+A command or a script path may not start with `-` or `+`, or for PowerShell
+on Windows with `/`, so that no shell can read it as an option. Arguments
+after it are the child's own. Everything else is refused: no command at all,
+any other option, a long option, an option glued to another or to its value
+(`-ec`, `-oerrexit`, `/q/c`, `-Command:x`), an abbreviation not listed, and
+`-NoExit` or `-Interactive`. So `bash -c 'make test'`, `bash -eu deploy.sh`,
+`bash -o pipefail -c '<command>'`, `cmd /d /c deploy.cmd`, and
+`pwsh -NoProfile -File sync.ps1` run, and `bash`, `bash -i`, `bash -s`,
+`bash -ec '<command>'`, `bash --norc script.sh`, `cmd /k`, and `pwsh -NoExit
+-Command x` are refused.
 
 `--allow-interactive-shell` overrides the refusal for one invocation. It has
 no environment variable and no configuration form, so it has to be written
@@ -806,7 +822,7 @@ code; a test holds the two tables to the same codes and meanings.
 | 110 | Server or protocol failure: 5xx, a 1xx or success status the endpoint does not document, or a response the CLI cannot parse | every command |
 | 111 | Request refused: any other 4xx, including an oversized limit | every command, such as the 400 for `--totp` when an entry's stored seed cannot produce a code, an oversized or invalid `--limit`, `vault list` without `--vault`, and a write the server refuses as invalid, such as an unknown template, a generation constraint outside the policy, or a body over its bound |
 | 112 | Incomplete: the server marked a result truncated where a complete one was required | `vault list` and `vault search` with `--complete`, and every command that takes a reference when the search that resolves a name reference was truncated |
-| 113 | Interactive shell refused as the target | `vault run`, before any request, for a shell with nothing to run, unless `--allow-interactive-shell` is given |
+| 113 | Interactive shell refused as the target | `vault run`, before any request, for a shell in a form outside the list under "Interactive shells", unless `--allow-interactive-shell` is given |
 | 114 | Child could not be started: not found or not executable | `vault run`, before any request, for a command not found, not executable, or on Windows a batch file, and for a start the operating system refuses |
 | 115 | Interrupted before any child was started, or as one started, in which case that child was killed and reaped before the CLI exited | every command, on Ctrl+C, `SIGTERM`, Ctrl+Break on Windows, or `SIGQUIT` and `SIGHUP` on Linux and macOS, before anything is written, and `vault run` before its child starts or while it is starting; a write interrupted in flight says it may have been applied |
 | 116 | Delivery to the child failed after it started; the child is terminated | nothing yet: `vault run`'s delivery outside the environment, [vault-cli#3](https://github.com/bergesenlabs/vault-cli/issues/3) |

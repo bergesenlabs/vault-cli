@@ -161,11 +161,29 @@ public sealed class RunRulesTests
     }
 
     /// <summary>
-    /// The POSIX family: no operand, <c>-i</c>, and <c>-s</c> are
-    /// interactive; <c>-c</c> and a script are not; option values are skipped
-    /// rather than read as a script.
+    /// The POSIX family is an allowlist: leading <c>-</c> clusters of
+    /// <c>e</c>, <c>u</c>, <c>x</c>, and <c>v</c>, and <c>-o</c> or <c>+o</c>
+    /// with a safe name as a separate argument, then <c>-c</c> and a command,
+    /// or a script after an optional <c>--</c>. Everything else is refused,
+    /// including forms that would run and exit.
     /// </summary>
     [Theory]
+    [InlineData("bash", "-c true", false)]
+    [InlineData("bash", "-c 'x'", false)]
+    [InlineData("bash", "script.sh", false)]
+    [InlineData("bash", "-x script.sh", false)]
+    [InlineData("bash", "-eu script.sh", false)]
+    [InlineData("bash", "-e -u -x -v script.sh", false)]
+    [InlineData("bash", "-o errexit script.sh", false)]
+    [InlineData("bash", "-o pipefail -c 'x' a b", false)]
+    [InlineData("bash", "+o xtrace -eux -c true", false)]
+    [InlineData("bash", "-- script.sh", false)]
+    [InlineData("sh", "script.sh", false)]
+    [InlineData("sh", "-c 'exit 0' -s", false)]
+    [InlineData("zsh", "-- script.zsh", false)]
+    [InlineData("zsh", "-o errexit x", false)]
+    [InlineData("csh", "-c true", false)]
+    [InlineData("yash", "-o nounset -c true", false)]
     [InlineData("bash", "", true)]
     [InlineData("bash", "-i", true)]
     [InlineData("bash", "-s", true)]
@@ -176,31 +194,19 @@ public sealed class RunRulesTests
     [InlineData("bash", "-x", true)]
     [InlineData("bash", "-xi -c true", true)]
     [InlineData("bash", "-c -i", true)]
-    [InlineData("bash", "-c true", false)]
-    [InlineData("bash", "-ec true", false)]
-    [InlineData("bash", "script.sh", false)]
-    [InlineData("bash", "-x script.sh", false)]
+    [InlineData("bash", "-c", true)]
     [InlineData("bash", "-o errexit", true)]
-    [InlineData("bash", "-o errexit script.sh", false)]
+    [InlineData("bash", "-o errexit -- -script.sh", true)]
     [InlineData("bash", "+o posix", true)]
-    [InlineData("bash", "-O extglob -c true", false)]
+    [InlineData("bash", "-o Errexit script.sh", true)]
     [InlineData("bash", "--rcfile x", true)]
-    [InlineData("bash", "--rcfile x script.sh", false)]
     [InlineData("bash", "--rcfile=x", true)]
-    [InlineData("bash", "--init-file x script.sh", false)]
-    [InlineData("bash", "-- script.sh", false)]
     [InlineData("bash", "--", true)]
-    [InlineData("bash", "- script.sh", false)]
-    [InlineData("bash", "+x script.sh", false)]
     [InlineData("bash", "+i", true)]
-    [InlineData("sh", "-c 'exit 0' -s", false)]
     [InlineData("zsh", "", true)]
     [InlineData("dash", "-i script.sh", true)]
-    [InlineData("bash", "-C script.sh", false)]
     [InlineData("bash", "--interactive", true)]
     [InlineData("bash", "--interactive script.sh", true)]
-    [InlineData("bash", "--norc --noprofile script.sh", false)]
-    [InlineData("bash", "--login -c true", false)]
     [InlineData("bash", "--unknown script.sh", true)]
     [InlineData("zsh", "--shin-stdin x", true)]
     [InlineData("zsh", "--shinstdin x", true)]
@@ -208,7 +214,6 @@ public sealed class RunRulesTests
     [InlineData("zsh", "-o shinstdin x", true)]
     [InlineData("zsh", "-o SHIN_STDIN x", true)]
     [InlineData("zsh", "-o Interactive -c true", true)]
-    [InlineData("zsh", "+o shinstdin x", false)]
     [InlineData("zsh", "+o noshinstdin x", true)]
     [InlineData("zsh", "+o nointeractive -c true", true)]
     [InlineData("zsh", "+o NO_SHIN_STDIN x", true)]
@@ -216,41 +221,67 @@ public sealed class RunRulesTests
     [InlineData("zsh", "+xonoshinstdin x", true)]
     [InlineData("zsh", "+oNO_INTERACTIVE -c true", true)]
     [InlineData("yash", "+o nostdin x", true)]
-    [InlineData("zsh", "-o noshinstdin x", false)]
-    [InlineData("zsh", "-onointeractive x", false)]
-    [InlineData("zsh", "+o noerrexit x", false)]
     [InlineData("bash", "-oi emacs", true)]
     [InlineData("bash", "-oi emacs script.sh", true)]
     [InlineData("bash", "-ox errexit", true)]
-    [InlineData("bash", "-ox errexit script.sh", false)]
     [InlineData("bash", "-Os extglob", true)]
     [InlineData("bash", "-Os extglob script.sh", true)]
-    [InlineData("bash", "-oo errexit nounset script.sh", false)]
     [InlineData("bash", "-oo errexit shinstdin script.sh", true)]
     [InlineData("dash", "-oi errexit", true)]
     [InlineData("sh", "-oi errexit", true)]
     [InlineData("sh", "-ox errexit", true)]
     [InlineData("sh", "-oerrexit script.sh", true)]
-    [InlineData("ksh", "-oerrexit script.ksh", false)]
-    [InlineData("zsh", "-o errexit x", false)]
     [InlineData("yash", "--stdin x", true)]
     [InlineData("yash", "-o stdin x", true)]
     [InlineData("zsh", "-ocorrect", true)]
     [InlineData("zsh", "-onoclobber", true)]
     [InlineData("zsh", "-oSHINSTDIN -- x", true)]
-    [InlineData("zsh", "-oerrexit script.zsh", false)]
-    [InlineData("zsh", "-xoerrexit script.zsh", false)]
     [InlineData("ksh", "-onoclobber", true)]
     [InlineData("zsh", "-oInteractive -c true", true)]
     [InlineData("zsh", "--emulate sh", true)]
     [InlineData("zsh", "--emulate=sh", true)]
-    [InlineData("zsh", "--emulate sh script.zsh", false)]
     [InlineData("mksh", "-T 3", true)]
-    [InlineData("mksh", "-T 3 script.sh", false)]
     [InlineData("lksh", "-T 3", true)]
-    [InlineData("csh", "-c true", false)]
     [InlineData("tcsh", "", true)]
     [InlineData("pwsh", "", true)]
+
+    // Review round 8: bypasses of the grammar-reading rule.
+    [InlineData("bash", "-norc", true)]
+    [InlineData("bash", "-norc script.sh", true)]
+    [InlineData("rbash", "-protected", true)]
+    [InlineData("bash", "+s foo", true)]
+    [InlineData("sh", "+s foo", true)]
+    [InlineData("ash", "+i x", true)]
+    [InlineData("ash", "-x-c true", true)]
+    [InlineData("zsh", "-O -s x", true)]
+    [InlineData("zsh", "-Os x", true)]
+    [InlineData("zsh", "-Oi script.zsh", true)]
+    [InlineData("yash", "-o st x", true)]
+    [InlineData("yash", "-o inte x", true)]
+    [InlineData("yash", "+o nost x", true)]
+    [InlineData("yash", "-o s.t.d.i.n x", true)]
+
+    // Allowed by the grammar-reading rule, outside the allowlist since round 8.
+    [InlineData("bash", "-ec true", true)]
+    [InlineData("bash", "-O extglob -c true", true)]
+    [InlineData("bash", "--rcfile x script.sh", true)]
+    [InlineData("bash", "--init-file x script.sh", true)]
+    [InlineData("bash", "- script.sh", true)]
+    [InlineData("bash", "+x script.sh", true)]
+    [InlineData("bash", "-C script.sh", true)]
+    [InlineData("bash", "--norc --noprofile script.sh", true)]
+    [InlineData("bash", "--login -c true", true)]
+    [InlineData("zsh", "+o shinstdin x", true)]
+    [InlineData("zsh", "-o noshinstdin x", true)]
+    [InlineData("zsh", "-onointeractive x", true)]
+    [InlineData("zsh", "+o noerrexit x", true)]
+    [InlineData("bash", "-ox errexit script.sh", true)]
+    [InlineData("bash", "-oo errexit nounset script.sh", true)]
+    [InlineData("ksh", "-oerrexit script.ksh", true)]
+    [InlineData("zsh", "-oerrexit script.zsh", true)]
+    [InlineData("zsh", "-xoerrexit script.zsh", true)]
+    [InlineData("zsh", "--emulate sh script.zsh", true)]
+    [InlineData("mksh", "-T 3 script.sh", true)]
     [InlineData("python3", "", false)]
     [InlineData("notashell", "", false)]
     public void TheShellRuleOnPosix(string name, string arguments, bool refused)
@@ -261,35 +292,39 @@ public sealed class RunRulesTests
     }
 
     /// <summary>
-    /// fish, nu, xonsh, and elvish have option grammars of their own, several
-    /// options taking a value and then staying, so only <c>-c</c> (or
-    /// <c>--command</c>, <c>--commands</c>) with a command, or a script, runs.
+    /// fish, nu, xonsh, and elvish run only as <c>-c</c> and a command, or a
+    /// script, first; every other option is refused.
     /// </summary>
     [Theory]
-    [InlineData("fish", "", true)]
     [InlineData("fish", "-c true", false)]
-    [InlineData("fish", "-c", true)]
-    [InlineData("fish", "--command true", false)]
-    [InlineData("fish", "--command=true", false)]
+    [InlineData("fish", "-c x", false)]
+    [InlineData("fish", "-c true a b", false)]
     [InlineData("fish", "script.fish", false)]
+    [InlineData("nu", "-c ls", false)]
+    [InlineData("nu", "script.nu", false)]
+    [InlineData("elvish", "-c echo", false)]
+    [InlineData("xonsh", "script.xsh", false)]
+    [InlineData("fish", "", true)]
+    [InlineData("fish", "-c", true)]
+    [InlineData("fish", "-c -i", true)]
     [InlineData("fish", "-C setup", true)]
     [InlineData("fish", "-C setup script.fish", true)]
     [InlineData("fish", "--init-command setup", true)]
     [InlineData("fish", "--interactive -c true", true)]
     [InlineData("fish", "--no-config -c true", true)]
-    [InlineData("nu", "-c ls", false)]
-    [InlineData("nu", "--commands ls", false)]
-    [InlineData("nu", "--commands=ls", false)]
     [InlineData("nu", "-e ls", true)]
     [InlineData("nu", "--execute ls", true)]
-    [InlineData("nu", "script.nu", false)]
     [InlineData("elvish", "-rc x", true)]
     [InlineData("elvish", "--rc x", true)]
-    [InlineData("elvish", "-c echo", false)]
     [InlineData("xonsh", "--rc x", true)]
     [InlineData("xonsh", "-D A=1", true)]
     [InlineData("xonsh", "--shell-type readline", true)]
-    [InlineData("xonsh", "script.xsh", false)]
+
+    // Allowed by the grammar-reading rule, outside the allowlist since round 8.
+    [InlineData("fish", "--command true", true)]
+    [InlineData("fish", "--command=true", true)]
+    [InlineData("nu", "--commands ls", true)]
+    [InlineData("nu", "--commands=ls", true)]
     public void TheShellRuleForShellsWithTheirOwnGrammar(string name, string arguments, bool refused)
     {
         Assert.Equal(refused ? name : null, InteractiveShell.Refusal(name, name, Split(arguments), windows: false));
@@ -325,25 +360,32 @@ public sealed class RunRulesTests
     }
 
     /// <summary>
-    /// <c>cmd</c> exits after <c>/c</c> or <c>/r</c> and stays after
-    /// <c>/k</c>, whichever is first; it is a shell only on Windows.
+    /// <c>cmd</c> runs only with switches from the safe set, each an argument
+    /// of its own, before <c>/c</c> or <c>/r</c> as an argument of its own;
+    /// it is a shell only on Windows.
     /// </summary>
     [Theory]
+    [InlineData("/c dir", false)]
+    [InlineData("/C dir", false)]
+    [InlineData("/r dir", false)]
+    [InlineData("/d /c echo hi", false)]
+    [InlineData("/q /d /c dir", false)]
+    [InlineData("/c /k dir", false)]
+    [InlineData("/e:on /v:on /s /c dir", false)]
+    [InlineData("/D /Q /E:OFF /c dir", false)]
     [InlineData("", true)]
     [InlineData("/q", true)]
     [InlineData("/k dir", true)]
     [InlineData("/K dir", true)]
-    [InlineData("/c dir", false)]
-    [InlineData("/C dir", false)]
-    [InlineData("/r dir", false)]
-    [InlineData("/q /d /c dir", false)]
-    [InlineData("/q/c dir", false)]
-    [InlineData("/cdir", false)]
     [InlineData("/k /c dir", true)]
-    [InlineData("/c /k dir", false)]
-    [InlineData("/e:on /v:on /s /c dir", false)]
+    [InlineData("/t:0a /c dir", true)]
     [InlineData("script.cmd", true)]
     [InlineData("/", true)]
+
+    // Allowed by the grammar-reading rule, outside the allowlist since round 8.
+    [InlineData("/q/c dir", true)]
+    [InlineData("/q/c echo", true)]
+    [InlineData("/cdir", true)]
     public void TheShellRuleForCmd(string arguments, bool refused)
     {
         Assert.Equal(refused ? "cmd" : null, InteractiveShell.Refusal("cmd", "cmd", Split(arguments), windows: true));
@@ -351,52 +393,61 @@ public sealed class RunRulesTests
     }
 
     /// <summary>
-    /// PowerShell runs and exits with a command, an encoded command, or a
-    /// file, named or positional; it stays with none, with <c>-NoExit</c> or
-    /// <c>-Interactive</c>, and with <c>-Command -</c> or <c>-File -</c>,
-    /// which read stdin.
+    /// PowerShell runs only with <c>-NoProfile</c>, <c>-NonInteractive</c>,
+    /// <c>-NoLogo</c>, and <c>-ExecutionPolicy</c> with its value, by their
+    /// full names or <c>-nop</c>, <c>-noni</c>, <c>-nol</c>, <c>-ep</c>, and
+    /// <c>-ex</c>, before <c>-Command</c> or <c>-File</c> (or <c>-c</c>,
+    /// <c>-f</c>) with a value other than <c>-</c>, or a script.
     /// </summary>
     [Theory]
-    [InlineData("", true)]
-    [InlineData("-NoProfile", true)]
-    [InlineData("-NoLogo -NoProfile -NonInteractive", true)]
     [InlineData("-Command exit", false)]
     [InlineData("-command exit", false)]
     [InlineData("-c exit", false)]
-    [InlineData("-com exit", false)]
-    [InlineData("--command exit", false)]
-    [InlineData("/Command exit", false)]
-    [InlineData("-Command:exit", false)]
-    [InlineData("-Command", true)]
-    [InlineData("-Command -", true)]
-    [InlineData("-File -", true)]
-    [InlineData("-", true)]
     [InlineData("-File script.ps1", false)]
     [InlineData("-f script.ps1", false)]
     [InlineData("script.ps1", false)]
     [InlineData("-NoProfile script.ps1 arg", false)]
-    [InlineData("-EncodedCommand ZQB4AGkAdAA=", false)]
-    [InlineData("-e ZQB4AGkAdAA=", false)]
-    [InlineData("-ec ZQB4AGkAdAA=", false)]
-    [InlineData("-encodedc ZQB4AGkAdAA=", false)]
+    [InlineData("-NoProfile -File s.ps1", false)]
+    [InlineData("-nop -c \"x\"", false)]
+    [InlineData("-NoLogo -NoProfile -NonInteractive -c exit", false)]
+    [InlineData("-noni -nol -ex Bypass -File s.ps1", false)]
+    [InlineData("-ExecutionPolicy Bypass -File script.ps1", false)]
+    [InlineData("-ep Bypass -c exit", false)]
+    [InlineData("-c exit -NoExit", false)]
+    [InlineData("", true)]
+    [InlineData("-NoProfile", true)]
+    [InlineData("-nop", true)]
+    [InlineData("-NoLogo -NoProfile -NonInteractive", true)]
+    [InlineData("-Command", true)]
+    [InlineData("-Command -", true)]
+    [InlineData("-File -", true)]
+    [InlineData("-", true)]
     [InlineData("-enc ZQB4AGkAdAA=", true)]
-    [InlineData("-cwa exit", false)]
-    [InlineData("-CommandWithArgs exit", false)]
     [InlineData("-NoExit -Command exit", true)]
     [InlineData("-noe -c exit", true)]
     [InlineData("-Interactive -c exit", true)]
     [InlineData("-i script.ps1", true)]
-    [InlineData("-ExecutionPolicy Bypass -File script.ps1", false)]
     [InlineData("-ExecutionPolicy Bypass", true)]
-    [InlineData("-ep Bypass -c exit", false)]
-    [InlineData("-ExecutionPolicy:Bypass -c exit", false)]
-    [InlineData("-WorkingDirectory C:\\x -c exit", false)]
+    [InlineData("-ep", true)]
     [InlineData("-wd script.ps1", true)]
-    [InlineData("-OutputFormat Text -c exit", false)]
-    [InlineData("-WindowStyle Hidden script.ps1", false)]
     [InlineData("-ConfigurationName x", true)]
-    [InlineData("-Version 5.1 -c exit", false)]
-    [InlineData("-c exit -NoExit", false)]
+
+    // Allowed by the grammar-reading rule, outside the allowlist since round 8.
+    [InlineData("-com exit", true)]
+    [InlineData("--command exit", true)]
+    [InlineData("/Command exit", true)]
+    [InlineData("-Command:exit", true)]
+    [InlineData("-EncodedCommand ZQB4AGkAdAA=", true)]
+    [InlineData("-e ZQB4AGkAdAA=", true)]
+    [InlineData("-ec ZQB4AGkAdAA=", true)]
+    [InlineData("-encodedc ZQB4AGkAdAA=", true)]
+    [InlineData("-cwa exit", true)]
+    [InlineData("-CommandWithArgs exit", true)]
+    [InlineData("-ExecutionPolicy:Bypass -c exit", true)]
+    [InlineData("-WorkingDirectory C:\\x -c exit", true)]
+    [InlineData("-OutputFormat Text -c exit", true)]
+    [InlineData("-WindowStyle Hidden script.ps1", true)]
+    [InlineData("-Version 5.1 -c exit", true)]
     public void TheShellRuleForPowerShell(string arguments, bool refused)
     {
         foreach (string name in new[] { "pwsh", "powershell" })

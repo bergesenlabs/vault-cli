@@ -269,10 +269,11 @@ public sealed class ProcessTests
     }
 
     /// <summary>
-    /// <c>SIGTERM</c> and <c>SIGINT</c> sent to the CLI while its child runs
-    /// reach the child, which records them, and the CLI exits with the
-    /// child's status only once the child has exited. CI has no controlling
-    /// terminal, so <c>SIGINT</c> is forwarded too.
+    /// Each signal sent to the CLI while its child runs reaches the child
+    /// exactly once, and the CLI exits with the child's status only once the
+    /// child has exited. The CLI is started under <c>setsid</c>, in a session
+    /// with no controlling terminal, so <c>SIGINT</c> and <c>SIGQUIT</c> are
+    /// forwarded too, whatever terminal the test host itself has.
     /// </summary>
     [LinuxTheory]
     [InlineData("TERM", "SIGTERM")]
@@ -281,13 +282,6 @@ public sealed class ProcessTests
     [InlineData("QUIT", "SIGQUIT")]
     public async Task ASignalToTheCliReachesTheChild(string signal, string recorded)
     {
-        if (signal is "INT" or "QUIT" && InTerminalForeground())
-        {
-            // Run from an interactive terminal, SIGINT is the terminal's to
-            // deliver and is not forwarded; CI has no terminal.
-            return;
-        }
-
         await using TrustedOrigin origin = await TrustedOrigin.StartAsync("signal-value");
         using RunHarness files = new();
         Dictionary<string, string> environment = new(origin.Environment, StringComparer.Ordinal)
@@ -300,7 +294,8 @@ public sealed class ProcessTests
         ProcessRun run = await ProcessRun.StartAsync(
             environment,
             ["run", "--secret", $"DB_PASSWORD={CliHarness.EntryId:D}/Password", "--", .. RunHarness.Child()],
-            async process =>
+            launcher: "setsid",
+            whileRunning: async process =>
             {
                 Stopwatch waited = Stopwatch.StartNew();
                 while (ChildReport.Read(files.ReportPath)?.Events.Contains("ready") != true
@@ -428,32 +423,6 @@ public sealed class ProcessTests
         Assert.Equal(7, script.ExitCode);
     }
 
-    /// <summary>
-    /// Whether this process is in the foreground of a controlling terminal,
-    /// where the CLI it starts would not forward <c>SIGINT</c>.
-    /// </summary>
-    internal static bool InTerminalForeground()
-    {
-        if (OperatingSystem.IsWindows())
-        {
-            return false;
-        }
-
-        try
-        {
-            using FileStream terminal = File.Open("/dev/tty", FileMode.Open, FileAccess.Read);
-            return true;
-        }
-        catch (IOException)
-        {
-            return false;
-        }
-        catch (UnauthorizedAccessException)
-        {
-            return false;
-        }
-    }
-
     private static string Quote(string argument)
     {
         return "'" + argument.Replace("'", "'\\''", StringComparison.Ordinal) + "'";
@@ -494,15 +463,23 @@ public sealed class ProcessTests
         public static async Task<ProcessRun> StartAsync(
             Dictionary<string, string> environment,
             string[] arguments,
-            Func<Process, Task>? whileRunning = null)
+            Func<Process, Task>? whileRunning = null,
+            string? launcher = null)
         {
             using TemporaryDirectory temporary = new();
-            ProcessStartInfo start = new(DotnetHost())
+            ProcessStartInfo start = new(launcher ?? DotnetHost())
             {
                 RedirectStandardOutput = true,
                 RedirectStandardError = true,
                 UseShellExecute = false,
             };
+            if (launcher is not null)
+            {
+                // A launcher that execs the CLI in place, such as setsid,
+                // so the process the test signals is the CLI itself.
+                start.ArgumentList.Add(DotnetHost());
+            }
+
             start.ArgumentList.Add(Path.Combine(AppContext.BaseDirectory, "vault.dll"));
             foreach (string argument in arguments)
             {

@@ -507,10 +507,11 @@ public sealed class RunCommandTests
     [InlineData(PosixSignal.SIGHUP, "signal SIGHUP")]
     public async Task TheLauncherForwardsASignalOnPosixOnly(PosixSignal signal, string recorded)
     {
-        if (signal is PosixSignal.SIGINT or PosixSignal.SIGQUIT && ProcessTests.InTerminalForeground())
+        if (signal is PosixSignal.SIGINT or PosixSignal.SIGQUIT && TerminalProbe.InForeground())
         {
-            // Run from an interactive terminal, SIGINT is the terminal's to
-            // deliver and is not forwarded; CI has no terminal.
+            // In the foreground of a terminal, as a runner started from one
+            // may be, these are the terminal's to deliver and are not
+            // forwarded; ProcessTests holds that case and the other.
             return;
         }
 

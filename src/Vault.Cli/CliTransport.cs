@@ -43,10 +43,17 @@ internal static class CliTransport
     private const string EndpointReachProperty = "vault-cli.endpoint-reach";
 
     /// <summary>
+    /// <c>MAJOR.MINOR.PATCH</c> of the assembly, which the release workflow
+    /// stamps from the tag it builds, so <c>vault --version</c> and the user
+    /// agent both name the release.
+    /// </summary>
+    public static string ReleaseVersion { get; } = Version();
+
+    /// <summary>
     /// <c>vault-cli/MAJOR.MINOR.PATCH</c>. The server records it as it records
     /// every user agent, and it is an input to no decision on either side.
     /// </summary>
-    public static string UserAgent { get; } = $"{UserAgentProduct}/{Version()}";
+    public static string UserAgent { get; } = $"{UserAgentProduct}/{ReleaseVersion}";
 
     /// <summary>
     /// The handler every request uses, with <paramref name="proxy"/> or with

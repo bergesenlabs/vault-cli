@@ -14,7 +14,7 @@ internal sealed record CliRun(int ExitCode, byte[] Stdout, string Stderr)
 /// <summary>
 /// Drives <see cref="VaultCli.RunAsync"/> the way <c>Program</c> does, with
 /// the environment, the handler, and the timeout injected, and, where a test
-/// gives them, the key-file system and the clock.
+/// gives them, the key-file system, the credential store, and the clock.
 /// </summary>
 /// <remarks>
 /// Every run asserts the two properties no path may break, whatever the test
@@ -92,7 +92,8 @@ internal static class CliHarness
         KeyFileSystem? keyFiles,
         TimeProvider? time,
         string[] arguments,
-        bool stdoutIsTerminal = false)
+        bool stdoutIsTerminal = false,
+        CredentialStore? credentials = null)
     {
         using MemoryStream stdout = new();
         using StringWriter stderr = new();
@@ -107,6 +108,7 @@ internal static class CliHarness
             createHandler,
             timeout ?? CliTransport.Timeout,
             keyFiles ?? KeyFileSystem.Platform,
+            credentials ?? CredentialStore.Platform,
             time ?? TimeProvider.System,
             stdoutIsTerminal));
 
@@ -136,6 +138,7 @@ internal static class CliHarness
             _ => handler,
             CliTransport.Timeout,
             KeyFileSystem.Platform,
+            CredentialStore.Platform,
             TimeProvider.System));
 
         string text = stderr.ToString();

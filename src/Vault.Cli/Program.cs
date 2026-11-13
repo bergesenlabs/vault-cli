@@ -4,8 +4,8 @@ namespace Vault.Cli;
 
 /// <summary>
 /// The process entry point: real streams, the real environment, the real
-/// handler, file system, and clock, and the signal handlers that raise
-/// <see cref="CliInterrupt"/>.
+/// handler, file system, credential store, and clock, and the signal
+/// handlers that raise <see cref="CliInterrupt"/>.
 /// </summary>
 internal static class Program
 {
@@ -26,6 +26,7 @@ internal static class Program
                 CliTransport.CreateHandler,
                 CliTransport.Timeout,
                 KeyFileSystem.Platform,
+                CredentialStore.Platform,
                 TimeProvider.System,
                 StdoutIsTerminal: !Console.IsOutputRedirected));
         }

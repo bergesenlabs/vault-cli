@@ -30,7 +30,7 @@ internal sealed class WindowsFactAttribute : FactAttribute
     {
         if (!OperatingSystem.IsWindows())
         {
-            Skip = "Named pipes opened by path are Windows behaviour; the Windows CI leg is #270's.";
+            Skip = "Windows behaviour (named pipes, Credential Manager); CI runs this on its Windows job.";
         }
     }
 }
@@ -171,5 +171,31 @@ internal sealed class ScriptedKeyFileSystem(
         {
             // Nothing is held open.
         }
+    }
+}
+
+/// <summary>
+/// A credential store that answers every read with one scripted result, and
+/// records the target names it was asked for, so a test can tell a store
+/// that was never read from one that was.
+/// </summary>
+internal sealed class ScriptedCredentialStore(StoredCredential result) : CredentialStore
+{
+    private readonly List<string> targets = [];
+
+    public IReadOnlyList<string> Targets => targets;
+
+    /// <summary>The blob handed out, which the CLI is expected to clear.</summary>
+    public byte[]? Blob => result.Blob;
+
+    public static ScriptedCredentialStore Holding(byte[] blob)
+    {
+        return new ScriptedCredentialStore(new StoredCredential(StoredCredentialStatus.Found, blob));
+    }
+
+    public override StoredCredential ReadGeneric(string target)
+    {
+        targets.Add(target);
+        return result;
     }
 }

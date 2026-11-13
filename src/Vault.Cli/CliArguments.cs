@@ -62,6 +62,7 @@ internal sealed record CliArguments(
     bool Newline,
     string? Url,
     string? KeyFile,
+    string? KeyCredential,
     string? Vault,
     string? Collection,
     int? Limit,
@@ -82,6 +83,8 @@ internal sealed record CliArguments(
 
     public const string KeyFileOption = "--key-file";
 
+    public const string KeyCredentialOption = "--key-credential";
+
     public const string VaultOption = "--vault";
 
     public const string CollectionOption = "--collection";
@@ -95,18 +98,22 @@ internal sealed record CliArguments(
     public const string TableOption = "--table";
 
     public const string GetUsage =
-        "usage: vault get <reference> [--totp] [--newline] [--url <https-url>] [--key-file <path>]";
+        "usage: vault get <reference> [--totp] [--newline] [--url <https-url>]"
+        + " [--key-file <path> | --key-credential <target>]";
 
     public const string VaultsUsage =
-        "usage: vault vaults [--json | --table] [--url <https-url>] [--key-file <path>]";
+        "usage: vault vaults [--json | --table] [--url <https-url>]"
+        + " [--key-file <path> | --key-credential <target>]";
 
     public const string ListUsage =
         "usage: vault list --vault <vault> [--collection <collection>] [--limit <n>] [--complete]"
-        + " [--json | --table] [--url <https-url>] [--key-file <path>]";
+        + " [--json | --table] [--url <https-url>]"
+        + " [--key-file <path> | --key-credential <target>]";
 
     public const string SearchUsage =
         "usage: vault search <query> [--vault <vault>] [--collection <collection>] [--limit <n>]"
-        + " [--complete] [--json | --table] [--url <https-url>] [--key-file <path>]";
+        + " [--complete] [--json | --table] [--url <https-url>]"
+        + " [--key-file <path> | --key-credential <target>]";
 
     /// <summary>
     /// The usage line for a failure that cannot be pinned to one command: no
@@ -154,6 +161,7 @@ internal sealed record CliArguments(
             {
                 case CliEndpoint.Option:
                 case KeyFileOption:
+                case KeyCredentialOption:
                 case VaultOption:
                 case CollectionOption:
                 case LimitOption:
@@ -205,7 +213,8 @@ internal sealed record CliArguments(
 
         foreach (string option in options.Keys)
         {
-            if (option is not CliEndpoint.Option and not KeyFileOption && !accepted.Contains(option))
+            if (option is not CliEndpoint.Option and not KeyFileOption and not KeyCredentialOption
+                && !accepted.Contains(option))
             {
                 throw Failure($"vault {commandName} does not take {option}", usage);
             }
@@ -240,6 +249,7 @@ internal sealed record CliArguments(
             options.ContainsKey(NewlineOption),
             options.GetValueOrDefault(CliEndpoint.Option),
             options.GetValueOrDefault(KeyFileOption),
+            options.GetValueOrDefault(KeyCredentialOption),
             ContainerName(options, VaultOption, usage),
             ContainerName(options, CollectionOption, usage),
             ParseLimit(options, usage),

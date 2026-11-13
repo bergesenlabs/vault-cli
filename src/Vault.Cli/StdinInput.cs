@@ -51,9 +51,12 @@ internal static class StdinInput
     /// Everything on stdin, up to <see cref="MaximumBytes"/>. The caller
     /// clears the array once it has used it.
     /// </summary>
-    public static async Task<byte[]> ReadAsync(Stream? stdin, bool isTerminal, CancellationToken cancellationToken)
+    public static async Task<byte[]> ReadAsync(
+        Func<Stream>? openStdin,
+        bool isTerminal,
+        CancellationToken cancellationToken)
     {
-        if (stdin is null || isTerminal)
+        if (openStdin is null || isTerminal)
         {
             throw new CliFailure(
                 CliExitCode.Usage,
@@ -61,6 +64,10 @@ internal static class StdinInput
                     + " where a typed value would be echoed");
         }
 
+        // Not disposed: a read abandoned on an interrupt may still be blocked
+        // in the stream, and closing the console handle under it can block
+        // in turn. The process ends right after, which releases it.
+        Stream stdin = openStdin();
         byte[] buffer = new byte[MaximumBytes + 1];
         int length = 0;
         try

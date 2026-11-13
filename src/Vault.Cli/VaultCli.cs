@@ -10,8 +10,9 @@ namespace Vault.Cli;
 /// ones. <see cref="CreateHandler"/> is given the proxy the environment chose,
 /// or <see langword="null"/> for none. <see cref="StdoutIsTerminal"/> decides
 /// whether a listing is written as a table or as JSON when neither
-/// <c>--table</c> nor <c>--json</c> chose. <see cref="Stdin"/> is what
-/// <c>--stdin</c> reads, and <see cref="StdinIsTerminal"/> refuses it when a
+/// <c>--table</c> nor <c>--json</c> chose. <see cref="OpenStdin"/> opens
+/// what <c>--stdin</c> reads, and is called only for <c>--stdin</c>, so a run
+/// without it never touches stdin, and <see cref="StdinIsTerminal"/> refuses it when a
 /// person would be typing a value into an echoing terminal.
 /// </summary>
 internal sealed record CliInvocation(
@@ -26,7 +27,7 @@ internal sealed record CliInvocation(
     CredentialStore Credentials,
     TimeProvider Time,
     bool StdoutIsTerminal = false,
-    Stream? Stdin = null,
+    Func<Stream>? OpenStdin = null,
     bool StdinIsTerminal = false);
 
 /// <summary>
@@ -126,7 +127,7 @@ internal static class VaultCli
         catch (Exception exception)
 #pragma warning restore CA1031
         {
-            return Fail(invocation, Unanticipated(exception));
+            return Fail(invocation, InDoubt(state, Unanticipated(exception)));
         }
     }
 
@@ -183,7 +184,7 @@ internal static class VaultCli
         if (arguments.Stdin)
         {
             byte[] input = await StdinInput.ReadAsync(
-                invocation.Stdin,
+                invocation.OpenStdin,
                 invocation.StdinIsTerminal,
                 invocation.Interrupt.Token);
             if (arguments.Command == CliCommand.Create)

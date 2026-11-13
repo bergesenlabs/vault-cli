@@ -17,7 +17,6 @@ internal static class Program
             using PosixSignalRegistration? sigint = OnSignal(PosixSignal.SIGINT, interrupt);
             using PosixSignalRegistration? sigterm = OnSignal(PosixSignal.SIGTERM, interrupt);
             await using Stream stdout = Console.OpenStandardOutput();
-            await using Stream stdin = Console.OpenStandardInput();
             return await VaultCli.RunAsync(new CliInvocation(
                 args,
                 Environment.GetEnvironmentVariable,
@@ -30,7 +29,7 @@ internal static class Program
                 CredentialStore.Platform,
                 TimeProvider.System,
                 StdoutIsTerminal: !Console.IsOutputRedirected,
-                Stdin: stdin,
+                OpenStdin: Console.OpenStandardInput,
                 StdinIsTerminal: !Console.IsInputRedirected));
         }
 #pragma warning disable CA1031 // Even a failure setting up the streams exits 117, not with a runtime crash status.

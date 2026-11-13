@@ -114,7 +114,7 @@ internal static class CliHarness
             credentials ?? CredentialStore.Platform,
             time ?? TimeProvider.System,
             stdoutIsTerminal,
-            stdin,
+            stdin is null ? null : () => stdin,
             stdinIsTerminal));
 
         CliRun run = new(exitCode, stdout.ToArray(), stderr.ToString());

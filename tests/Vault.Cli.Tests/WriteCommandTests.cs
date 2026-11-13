@@ -933,7 +933,7 @@ public sealed class WriteCommandTests
     public async Task A412RetryRebuildsTheFieldsFromTheFreshRead()
     {
         string changed = $$"""
-            {"id":"{{Entry}}","vaultId":"{{Other}}","collectionId":"{{Copilot}}","template":"WebsiteLogin","version":9,
+            {"id":"{{Entry}}","vaultId":"{{Other}}","collectionId":"{{Copilot}}","template":"ApiCredential","version":9,
              "createdAtUtc":"{{Time}}","updatedAtUtc":"{{Time}}","fields":[
               {"id":"{{TitleId}}","name":"Title","sensitive":false,"value":"example.com"},
               {"id":"{{UsernameId}}","name":"Username","sensitive":false,"value":"robin"},
@@ -957,7 +957,7 @@ public sealed class WriteCommandTests
 
         Assert.Equal(0, run.ExitCode);
         Assert.Equal(
-            """{"template":"WebsiteLogin","fields":["""
+            """{"template":"ApiCredential","fields":["""
                 + Kept("Title", false, TitleId) + ","
                 + Kept("Username", false, UsernameId) + ","
                 + $$"""{"name":"Password","value":"{{Secret}}","sensitive":true,"existingFieldId":"{{PasswordId}}"},"""
@@ -1026,6 +1026,122 @@ public sealed class WriteCommandTests
         Assert.Equal(2, server.Requests.Count);
         Assert.Equal(server.Requests[0].IdempotencyKey, server.Requests[1].IdempotencyKey);
         Assert.Equal(server.Requests[0].Body, server.Requests[1].Body);
+    }
+
+    [Fact]
+    public async Task AnUnsetRetryRebuildsTheFieldsFromTheFreshRead()
+    {
+        string grown = $$"""
+            {"id":"{{Entry}}","template":"WebsiteLogin","version":9,"fields":[
+              {"id":"{{TitleId}}","name":"Title","sensitive":false,"value":"example.com"},
+              {"id":"{{CustomId}}","name":"API key","sensitive":true,"value":null},
+              {"id":"{{NewEntry}}","name":"Added elsewhere","sensitive":false,"value":"x"}]}
+            """;
+        WriteServer server = new WriteServer()
+            .On(
+                HttpMethod.Get,
+                EntryPath,
+                WriteServer.Json(HttpStatusCode.OK, EntryBody(7)),
+                WriteServer.Json(HttpStatusCode.OK, grown))
+            .On(
+                HttpMethod.Put,
+                EntryPath,
+                WriteServer.Problem(412, "version-conflict"),
+                WriteServer.Json(HttpStatusCode.OK, $$"""{"id":"{{Entry}}","version":10}"""));
+
+        CliRun run = await Run(server, null, "unset", $"{Entry}/API key");
+
+        Assert.Equal(0, run.ExitCode);
+        Assert.Equal("\"9\"", server.Requests[^1].IfMatch);
+        Assert.Equal(
+            """{"template":"WebsiteLogin","fields":["""
+                + Kept("Title", false, TitleId) + ","
+                + Kept("Added elsewhere", false, NewEntry)
+                + "]}",
+            server.Requests[^1].Body);
+    }
+
+    [Fact]
+    public async Task ADeleteRetrySendsTheFreshVersion()
+    {
+        WriteServer server = new WriteServer()
+            .On(
+                HttpMethod.Get,
+                EntryPath,
+                WriteServer.Json(HttpStatusCode.OK, EntryBody(7)),
+                WriteServer.Json(HttpStatusCode.OK, EntryBody(9)))
+            .On(
+                HttpMethod.Delete,
+                EntryPath,
+                WriteServer.Problem(412, "version-conflict"),
+                WriteServer.Empty(HttpStatusCode.NoContent));
+
+        CliRun run = await Run(server, null, "delete", Entry);
+
+        Assert.Equal(0, run.ExitCode);
+        Assert.Equal(
+            ["GET ", "DELETE \"7\"", "GET ", "DELETE \"9\""],
+            server.Requests.Select(request => $"{request.Method} {request.IfMatch}"));
+    }
+
+    /// <summary>
+    /// The success status alone marks the write applied: a content type the
+    /// CLI refuses, or a body that breaks while it is read, after it still
+    /// says so.
+    /// </summary>
+    [Theory]
+    [InlineData(false, 110)]
+    [InlineData(true, 102)]
+    public async Task ASuccessStatusMarksTheWriteAppliedWhateverFollows(bool bodyBreaks, int expected)
+    {
+        WriteServer server = new WriteServer()
+            .On(HttpMethod.Get, EntryPath, WriteServer.Json(HttpStatusCode.OK, EntryBody(7)))
+            .On(HttpMethod.Put, EntryPath, () =>
+            {
+                HttpResponseMessage response = new(HttpStatusCode.OK)
+                {
+                    Content = bodyBreaks
+                        ? new StreamContent(new BreakingBody())
+                        : new StringContent("<html></html>", Encoding.UTF8),
+                };
+                response.Content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue(
+                    bodyBreaks ? "application/json" : "text/html");
+                return response;
+            });
+
+        CliRun run = await Run(server, Secret, "set", $"{Entry}/Password", "--stdin");
+
+        Assert.Equal(expected, run.ExitCode);
+        Assert.EndsWith(
+            "; the server answered the write with its success status, so it was applied\n",
+            run.Stderr,
+            StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task AnInterruptAfterADeleteWasParkedSaysItWasApplied()
+    {
+        using CliInterrupt interrupt = new();
+        WriteServer server = Revisions(EntryBody(7)).On(HttpMethod.Delete, EntryPath, (_, _) =>
+        {
+            interrupt.Raise();
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NoContent));
+        });
+
+        CliRun run = await CliHarness.RunAsync(
+            CliHarness.Environment(key),
+            _ => server,
+            null,
+            interrupt,
+            null,
+            null,
+            ["delete", Entry],
+            stdin: new UnreadableStdin());
+
+        Assert.Equal(115, run.ExitCode);
+        Assert.Equal(
+            "vault: interrupted before the result was written; the server answered the write with its success status, so it was applied\n",
+            run.Stderr);
     }
 
     private static string Kept(string name, bool sensitive, string id)
@@ -1117,6 +1233,42 @@ public sealed class WriteCommandTests
         }
 
         public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        public override void Flush()
+        {
+            // Nothing is buffered.
+        }
+
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+
+        public override void SetLength(long value) => throw new NotSupportedException();
+
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    }
+
+    /// <summary>A response body whose read fails part way.</summary>
+    private sealed class BreakingBody : Stream
+    {
+        public override bool CanRead => true;
+
+        public override bool CanSeek => false;
+
+        public override bool CanWrite => false;
+
+        public override long Length => throw new NotSupportedException();
+
+        public override long Position
+        {
+            get => throw new NotSupportedException();
+            set => throw new NotSupportedException();
+        }
+
+        public override int Read(byte[] buffer, int offset, int count) => throw new IOException("connection reset");
+
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            throw new IOException("connection reset");
+        }
 
         public override void Flush()
         {

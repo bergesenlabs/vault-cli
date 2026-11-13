@@ -4,10 +4,15 @@
     listeners, plain and TLS, and runs the built CLI as a process. It never
     hosts the Vault server, and references no server code: the token-shape test
     uses IssuedTokenReference, a copy of the format the server issues.
+
+    AllowUnsafeBlocks is there for the LibraryImport source generator, as in
+    the CLI: the Windows credential tests write and delete a throwaway
+    Credential Manager entry with CredWriteW and CredDeleteW.
   -->
   <PropertyGroup>
     <IsPackable>false</IsPackable>
     <IsTestProject>true</IsTestProject>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
 
   <ItemGroup>

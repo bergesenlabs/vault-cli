@@ -45,9 +45,11 @@ change.
 
 ## CI
 
-Pull requests run on the bergesenlabs org runner `linux-1` (WSL on
-bergesen-big, `runs-on: [self-hosted, bergesen-big, Linux]`), which starts with
-that machine.
+Pull requests run on the bergesenlabs org runners on bergesen-big, which start
+with that machine: `linux-1` (WSL, `runs-on: [self-hosted, bergesen-big, Linux]`)
+runs the whole gate, and `windows-1` (`[self-hosted, bergesen-big, Windows]`)
+builds and runs the test project again on Windows, where the Credential
+Manager source and the other Windows-only tests run rather than skip.
 
 ## Writing
 

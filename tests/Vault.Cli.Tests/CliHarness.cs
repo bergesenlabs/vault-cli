@@ -14,7 +14,7 @@ internal sealed record CliRun(int ExitCode, byte[] Stdout, string Stderr)
 /// <summary>
 /// Drives <see cref="VaultCli.RunAsync"/> the way <c>Program</c> does, with
 /// the environment, the handler, and the timeout injected, and, where a test
-/// gives them, the key-file system and the clock.
+/// gives them, the key-file system, the credential store, and the clock.
 /// </summary>
 /// <remarks>
 /// Every run asserts the two properties no path may break, whatever the test
@@ -92,7 +92,9 @@ internal static class CliHarness
         KeyFileSystem? keyFiles,
         TimeProvider? time,
         string[] arguments,
-        bool stdoutIsTerminal = false)
+        bool stdoutIsTerminal = false,
+        CredentialStore? credentials = null,
+        IReadOnlyList<string>? secrets = null)
     {
         using MemoryStream stdout = new();
         using StringWriter stderr = new();
@@ -107,11 +109,12 @@ internal static class CliHarness
             createHandler,
             timeout ?? CliTransport.Timeout,
             keyFiles ?? KeyFileSystem.Platform,
+            credentials ?? CredentialStore.Platform,
             time ?? TimeProvider.System,
             stdoutIsTerminal));
 
         CliRun run = new(exitCode, stdout.ToArray(), stderr.ToString());
-        AssertContract(run, environment);
+        AssertContract(run, environment, secrets ?? []);
         return run;
     }
 
@@ -136,6 +139,7 @@ internal static class CliHarness
             _ => handler,
             CliTransport.Timeout,
             KeyFileSystem.Platform,
+            CredentialStore.Platform,
             TimeProvider.System));
 
         string text = stderr.ToString();
@@ -155,7 +159,8 @@ internal static class CliHarness
 
     private static void AssertContract(
         CliRun run,
-        IReadOnlyDictionary<string, string?> environment)
+        IReadOnlyDictionary<string, string?> environment,
+        IReadOnlyList<string> secrets)
     {
         if (run.ExitCode != 0)
         {
@@ -175,6 +180,18 @@ internal static class CliHarness
         {
             Assert.DoesNotContain(key, run.Stderr, StringComparison.Ordinal);
             Assert.DoesNotContain(key, run.StdoutText, StringComparison.Ordinal);
+        }
+
+        // A key that reached the CLI some other way, such as from a
+        // credential store, is held out of both streams too, whole and by
+        // either end, so a diagnostic that quotes part of it fails here.
+        foreach (string secret in secrets)
+        {
+            foreach (string part in new[] { secret, secret[..20], secret[^20..] })
+            {
+                Assert.DoesNotContain(part, run.Stderr, StringComparison.Ordinal);
+                Assert.DoesNotContain(part, run.StdoutText, StringComparison.Ordinal);
+            }
         }
     }
 }

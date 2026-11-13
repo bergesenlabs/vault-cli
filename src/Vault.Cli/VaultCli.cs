@@ -6,7 +6,7 @@ namespace Vault.Cli;
 /// <summary>
 /// Everything one run of the CLI reads from and writes to, so a test can
 /// drive the whole path with a stub handler, an injected environment, file
-/// system, clock, and timeout, and <c>Program</c> can drive it with the real
+/// system, credential store, clock, and timeout, and <c>Program</c> can drive it with the real
 /// ones. <see cref="CreateHandler"/> is given the proxy the environment chose,
 /// or <see langword="null"/> for none. <see cref="StdoutIsTerminal"/> decides
 /// whether a listing is written as a table or as JSON when neither
@@ -21,6 +21,7 @@ internal sealed record CliInvocation(
     Func<IWebProxy?, HttpMessageHandler> CreateHandler,
     TimeSpan Timeout,
     KeyFileSystem KeyFiles,
+    CredentialStore Credentials,
     TimeProvider Time,
     bool StdoutIsTerminal = false);
 
@@ -142,7 +143,12 @@ internal static class VaultCli
             arguments.Url,
             invocation.Environment(CliEndpoint.Variable));
         CliProxy? proxy = CliProxy.FromEnvironment(invocation.Environment);
-        string token = CliCredential.Read(invocation.Environment, arguments.KeyFile, invocation.KeyFiles);
+        string token = CliCredential.Read(
+            invocation.Environment,
+            arguments.KeyFile,
+            arguments.KeyCredential,
+            invocation.KeyFiles,
+            invocation.Credentials);
 
         invocation.Interrupt.Token.ThrowIfCancellationRequested();
         using HttpMessageHandler handler = invocation.CreateHandler(proxy);

@@ -32,7 +32,8 @@ DB_PASSWORD="$(vault get 'Personal/Work/Prod DB/Password')"   # an entry by name
 This release has four commands. `vault get` reads one field, or one TOTP code,
 of an entry named by its identifier or by its vault and title. `vault vaults`,
 `vault list`, and `vault search` show what a key can reach without disclosing
-any secret. It takes its key from the environment or from a key file, reaches
+any secret. It takes its key from the environment, from a key file, or from
+Windows Credential Manager, reaches
 Vault directly or through an HTTPS proxy, and waits out a rate limit within a
 fixed budget. Each of the following arrives in a later release, and until then
 is refused or absent rather than half there:
@@ -62,11 +63,14 @@ self-contained binaries that do not are #270's.
 Two things are needed: the agent key and the server's address. Neither is
 ever typed on a command line that other users and logs can read.
 
-**The agent key** comes from exactly one of three sources:
+**The agent key** comes from exactly one of these sources:
 
 - `VAULT_AGENT_KEY`, holding the key itself;
 - `VAULT_AGENT_KEY_FILE`, naming a key file;
-- `--key-file <path>`, naming a key file.
+- `--key-file <path>`, naming a key file;
+- `VAULT_AGENT_KEY_CREDENTIAL`, naming an entry in the operating system's
+  credential store;
+- `--key-credential <target>`, naming an entry in the credential store.
 
 The key is exactly as the Security page issued it: `vlt_agent_`, 11
 characters, a full stop, and 43 characters, 65 in all. Issue a key with read
@@ -82,7 +86,7 @@ access to the entries the job needs and nothing more.
   trailing newline is not trimmed there.
 - There is no option that takes a key and there never will be. On Linux a
   command line is readable by every user on the host. `--key-file` takes a
-  path, never a key.
+  path, and `--key-credential` an entry's name, never a key.
 
 **A key file** holds the key and nothing else. Whitespace around it is
 trimmed, so a newline from `echo` is fine; a second line, a comment, or
@@ -111,6 +115,28 @@ On Windows the CLI checks no access control list. The key file is protected
 only by the ACL you give it, so keep it under your own profile, for example
 `%USERPROFILE%\.vault\deploy-key`, where other users cannot read it by
 default.
+
+**In the credential store**, on Windows, the key is a generic credential in
+Credential Manager, which keeps it encrypted under your profile. Create it
+with `cmdkey`, which prompts for the key so it never reaches a command line,
+and name it to the CLI by its target:
+
+```powershell
+cmdkey /generic:vault.example.com/agent /user:deploy /pass
+$env:VAULT_AGENT_KEY_CREDENTIAL = "vault.example.com/agent"
+vault get 3f2a8c1e-5b7d-4e9f-a0c1-2d3e4f5a6b7c/Password
+```
+
+The `/user` label is yours to choose; the CLI reads only the value. It reads
+the entry afresh on every run, decodes it as UTF-16LE, which is what `cmdkey`
+writes, and holds it to the same exact shape as `VAULT_AGENT_KEY`, so a
+trailing newline is not trimmed. An entry that does not exist, an empty one,
+one that is not UTF-16LE text, and one that is not a key are each 101 before
+any request, and the message names the variable or the option, never the
+target, so a key pasted where the target belongs does not land in a log. The
+CLI only reads the store: it never creates, changes, or deletes an entry,
+never prompts, and keeps nothing it read. On macOS and Linux the source is
+recognised and refused with 101 in this release.
 
 **In a container**, the default secret mounts fail the Linux rule. Kubernetes
 projects a secret as a root-owned `0644` file, and adds group bits under
@@ -160,7 +186,7 @@ yourself, or wait for `vault run`.
 ## `vault get`
 
 ```text
-vault get <reference> [--totp] [--newline] [--url <https-url>] [--key-file <path>]
+vault get <reference> [--totp] [--newline] [--url <https-url>] [--key-file <path> | --key-credential <target>]
 ```
 
 - `vault get <entry-id>/<field>` prints that field's value, read through
@@ -305,7 +331,7 @@ nothing is cached between runs.
 ## `vault vaults`, `vault list`, and `vault search`
 
 ```text
-vault vaults [--json | --table] [--url <https-url>] [--key-file <path>]
+vault vaults [--json | --table] [--url <https-url>] [--key-file <path> | --key-credential <target>]
 vault list --vault <vault> [--collection <collection>] [--limit <n>] [--complete] [--json | --table] ...
 vault search <query> [--vault <vault>] [--collection <collection>] [--limit <n>] [--complete] [--json | --table] ...
 ```
@@ -404,7 +430,7 @@ code; a test holds the two tables to the same codes and meanings.
 | --- | --- | --- |
 | 0 | Success | every command |
 | 100 | Usage error: unknown command or option, malformed reference, conflicting options, no endpoint, or a malformed endpoint | every command, including a malformed `--limit`, an empty or over-long query, and a name reference whose title is over 200 characters |
-| 101 | Credential failure: no source, more than one source, an empty source, or a key file that fails its preconditions | every command, before any request |
+| 101 | Credential failure: no source, more than one source, an empty source, a key file that fails its preconditions, or a credential-store entry that is missing, unreadable, or not a key | every command, before any request, including `--key-credential` and `VAULT_AGENT_KEY_CREDENTIAL` on a platform whose store this release does not read |
 | 102 | Transport failure: connection refused, DNS failure, TLS handshake or certificate failure, timeout | every command |
 | 103 | Transport policy refusal: a plaintext endpoint, or any redirect | every command, before any connection for `http://` |
 | 104 | Authentication failure: the server answered 401 | every command |
@@ -512,6 +538,8 @@ line.
 - Write to disk: no cache of a key, a response, a resolved name, or an
   identifier, no temporary file, no log, no terminal title. It never writes, creates, or changes the
   permissions of a key file.
+- Create, change, or delete an entry in the credential store, or prompt for
+  one.
 - Put a key, a value, or a response body on stderr.
 - Exit 0 without writing a value, or start writing one before the whole
   response has been read and parsed. A listing is written only once every

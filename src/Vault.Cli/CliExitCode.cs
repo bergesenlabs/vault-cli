@@ -72,8 +72,8 @@ internal enum CliExitCode
 
     /// <summary>
     /// The server answered 412: the entry changed between the read a write
-    /// was built from and the write, on every attempt (vault-cli#12). A read cannot
-    /// raise it.
+    /// was built from and the write, on every attempt (vault-cli#12). REST v1
+    /// answers 412 only to a write.
     /// </summary>
     VersionConflict = 118,
 

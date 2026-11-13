@@ -92,9 +92,12 @@ internal static class VaultCli
             // Raised before the value was written, so the run reports the
             // interrupt rather than whichever failure the cancellation, or a
             // read that broke as it landed, happened to produce.
-            return Fail(invocation, InDoubt(state, state.WriteInDoubt
-                ? new CliFailure(CliExitCode.Interrupted, "interrupted while a write was in flight")
-                : RestRequest.Interrupted()));
+            return Fail(invocation, InDoubt(state, state switch
+            {
+                { WriteInDoubt: true } => new CliFailure(CliExitCode.Interrupted, "interrupted while a write was in flight"),
+                { WriteApplied: true } => new CliFailure(CliExitCode.Interrupted, "interrupted before the result was written"),
+                _ => RestRequest.Interrupted(),
+            }));
         }
         catch (CliFailure failure)
         {
@@ -140,13 +143,21 @@ internal static class VaultCli
 
     /// <summary>
     /// The failure, saying the write may have been applied when one was sent
-    /// and nothing settled whether it was.
+    /// and nothing settled whether it was, and that it was applied when the
+    /// server answered it with its success status.
     /// </summary>
     private static CliFailure InDoubt(RunState state, CliFailure failure)
     {
-        return state.WriteInDoubt
-            ? new CliFailure(failure.Code, failure.Message + "; the write may have been applied, so check before retrying it")
-            : failure;
+        return state switch
+        {
+            { WriteInDoubt: true } => new CliFailure(
+                failure.Code,
+                failure.Message + "; the write may have been applied, so check before retrying it"),
+            { WriteApplied: true } => new CliFailure(
+                failure.Code,
+                failure.Message + "; the server answered the write with its success status, so it was applied"),
+            _ => failure,
+        };
     }
 
     /// <summary>
@@ -358,5 +369,7 @@ internal static class VaultCli
         public RestSession? Session { get; set; }
 
         public bool WriteInDoubt => Session?.WriteInDoubt ?? false;
+
+        public bool WriteApplied => Session?.WriteApplied ?? false;
     }
 }

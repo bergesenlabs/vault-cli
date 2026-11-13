@@ -10,6 +10,9 @@ namespace Vault.Cli;
 /// <remarks>
 /// The body is sent as it is, never logged or repeated, and only to the
 /// target, which is always under the configured origin.
+/// <see cref="Answered"/> is called as soon as the success status arrives,
+/// before the body is read, because from that moment the server has acted on
+/// the request whatever happens to the rest of the response.
 /// </remarks>
 internal sealed record RestCall(
     HttpMethod Method,
@@ -17,7 +20,8 @@ internal sealed record RestCall(
     int Success,
     byte[]? Body = null,
     string? IfMatch = null,
-    string? IdempotencyKey = null)
+    string? IdempotencyKey = null,
+    Action? Answered = null)
 {
     public static RestCall Get(Uri uri)
     {
@@ -277,6 +281,8 @@ internal static class RestRequest
             {
                 throw await RefusalAsync(response, status, code, token, linked.Token);
             }
+
+            call.Answered?.Invoke();
 
             // A delete's 204 has no body, and none is read.
             if (status == NoContent)

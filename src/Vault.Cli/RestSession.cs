@@ -34,6 +34,12 @@ internal sealed class RestSession(
     /// </summary>
     public bool WriteInDoubt { get; private set; }
 
+    /// <summary>
+    /// Whether a write in this run was answered with its success status, so
+    /// the server applied it, whatever fails after that.
+    /// </summary>
+    public bool WriteApplied { get; private set; }
+
     public Task<byte[]> GetAsync(Uri requestUri)
     {
         return SendAsync(RestCall.Get(requestUri));
@@ -49,17 +55,12 @@ internal sealed class RestSession(
         {
             byte[] body = await RestRequest.SendAsync(
                 handler,
-                call,
+                write ? call with { Answered = Applied } : call,
                 token,
                 interrupt,
                 timeout,
                 budget,
                 proxy is not null && !proxy.IsBypassed(call.Uri) ? proxy.Name : null);
-            if (write)
-            {
-                WriteInDoubt = false;
-            }
-
             return body;
         }
         catch (CliFailure failure) when (write && !interrupt.IsRaised && IsRefusal(failure.Code))
@@ -67,6 +68,12 @@ internal sealed class RestSession(
             WriteInDoubt = false;
             throw;
         }
+    }
+
+    private void Applied()
+    {
+        WriteInDoubt = false;
+        WriteApplied = true;
     }
 
     /// <summary>

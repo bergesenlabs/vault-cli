@@ -21,9 +21,9 @@ namespace Vault.Cli;
 /// list REST v1's <c>PUT</c> replaces, and send it with <c>If-Match</c> naming
 /// the version read. Every field they do not change is sent with its id, its
 /// name and classification as read, and no value, which the server takes as
-/// "keep what is stored". So no sensitive value is read to keep it, none is
-/// sent back, and the key needs no <c>read</c> to change one field of an
-/// entry. <c>delete</c> reads the version the same way.
+/// "keep what is stored". So no sensitive value is read to keep it and none
+/// is sent back; the redacted read still needs the key's <c>read</c>.
+/// <c>delete</c> reads the version the same way.
 /// </para>
 /// <para>
 /// A <c>412</c> means the entry changed between that read and the write, and

@@ -472,9 +472,9 @@ the CLI adds no permission of its own and removes none.
   back once, in the create's response, and the CLI drops it unread; read it
   with `vault get <id>/Password` when it is needed.
 - Every create sends a fresh `Idempotency-Key`. The server answers the same
-  key with the same entry, so the one resend that can happen under a run,
-  .NET's own on a connection that closed before any response, cannot create a
-  second entry. A second run of the command is a second create.
+  key with the same entry, so a resend within one run, after a 429 or by
+  .NET itself on a connection that closed before any response, cannot create
+  a second entry. A second run of the command is a second create.
 - `vault set <reference> --stdin` changes the field the reference names, or
   adds it when the entry has none by that name. The name is matched as the
   server matches it, ignoring case and the whitespace around it, and a changed
@@ -496,7 +496,7 @@ sensitive value. So each reads the entry redacted, from
 `GET /api/v1/entries/{id}`, and sends every field it does not change with that
 field's id, its name, and its classification, and no value, which the server
 takes as "keep what is stored". No sensitive value is read to keep it and none
-is sent back, so a key without `read` can still change one field. The write
+is sent back; the redacted read still needs the key's `read`. The write
 carries `If-Match` with the version that read returned, and never moves the
 entry.
 
@@ -510,10 +510,16 @@ response does.
 is refused with 100 before any request. `set` removes exactly one trailing
 line ending, a line feed or a carriage return and line feed, which is what
 `echo`, a here-string, or PowerShell's pipeline adds, so a value that should
-itself end in one is given with two. A value that is empty once that is
-removed, and stdin that is not UTF-8, are refused with 100. A stdin that is a
-terminal is refused with 100 without being read, because a typed value would
-be echoed and an unattended run would wait for it.
+itself end in one is given with two. A value that is empty or only whitespace
+once that is removed, which the server would store as an empty value, stdin
+that is not UTF-8, and stdin that starts with a UTF-8 byte order mark, are
+refused with 100. A stdin that is a terminal is refused with 100 without being
+read, because a typed value would be echoed and an unattended run would wait
+for it. Ctrl+C or `SIGTERM` while stdin is being read exits 115. Windows
+PowerShell 5.1 sends every character outside ASCII down a pipe as `?` unless
+`$OutputEncoding = [Text.UTF8Encoding]::new($false)` is set first, and
+`Out-File -Encoding utf8` there writes a byte order mark; PowerShell 7 does
+neither.
 
 **When a write's outcome is unknown.** Once a write has been sent, a failure
 that does not settle whether the server applied it, a connection that failed,
@@ -521,9 +527,10 @@ the 30-second budget running out, a 5xx, an answer the CLI cannot read, or an
 interrupt, keeps its usual code and adds to the stderr line that the write
 may have been applied. Check with `vault get` or `vault list` before running
 a write again; a second `create` makes a second entry. A refusal by status,
-such as a `403`, a `409`, or the third `412`, means nothing was written. If
-stdout fails after a write succeeded, the run exits 117 and says the write
-itself was applied.
+such as a `403`, a `409`, or the third `412`, means nothing was written. A
+failure after the server answered the write with its success status, such as
+an answer whose body the CLI cannot read, or stdout failing as the result is
+written (117), says the write was applied.
 
 ## Exit codes
 

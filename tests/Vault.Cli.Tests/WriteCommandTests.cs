@@ -414,10 +414,19 @@ public sealed class WriteCommandTests
         Assert.Contains($"\"value\":\"{sent}\",", server.Requests[^1].Body, StringComparison.Ordinal);
     }
 
+    /// <summary>
+    /// Empty, or only whitespace once one line ending is removed, which the
+    /// server would store as an empty value and so clear the field.
+    /// </summary>
     [Theory]
     [InlineData("")]
     [InlineData("\n")]
     [InlineData("\r\n")]
+    [InlineData("  ")]
+    [InlineData("\t")]
+    [InlineData("\n\n")]
+    [InlineData(" \r\n")]
+    [InlineData("\u00a0\u2003")]
     public async Task AnEmptyValueIsRefusedBeforeAnyRequest(string stdin)
     {
         WriteServer server = Revisions(EntryBody(7));
@@ -811,6 +820,214 @@ public sealed class WriteCommandTests
         Assert.EndsWith("; the write itself was applied\n", stderr, StringComparison.Ordinal);
     }
 
+    [Theory]
+    [InlineData("set", $"{Entry}/Password", "--stdin")]
+    [InlineData("create", "--vault", Vault, "--template", "SecureNote", "--title", "T", "--stdin")]
+    public async Task StdinThatStartsWithAByteOrderMarkIsRefusedBeforeAnyRequest(params string[] arguments)
+    {
+        WriteServer server = Created();
+
+        CliRun run = await RunBytes(server, [0xEF, 0xBB, 0xBF, .. Encoding.UTF8.GetBytes("""{"fields":[]}""")], arguments);
+
+        Assert.Equal(100, run.ExitCode);
+        Assert.Contains("byte order mark", run.Stderr, StringComparison.Ordinal);
+        Assert.Empty(server.Requests);
+    }
+
+    /// <summary>
+    /// A byte order mark anywhere but the start is part of the value.
+    /// </summary>
+    [Fact]
+    public async Task AByteOrderMarkAfterTheStartIsPartOfTheValue()
+    {
+        WriteServer server = Revisions(EntryBody(7));
+
+        CliRun run = await RunBytes(server, [0x61, 0xEF, 0xBB, 0xBF], "set", $"{Entry}/Password", "--stdin");
+
+        Assert.Equal(0, run.ExitCode);
+        Assert.Contains("\"value\":\"a\\uFEFF\",", server.Requests[^1].Body, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// The console's stdin ignores cancellation, so an interrupt while a
+    /// writer holds stdin open and idle must abandon the read rather than
+    /// wait for the writer.
+    /// </summary>
+    [Fact]
+    public async Task AnInterruptWhileStdinIsIdleExits115WithoutWaitingForTheWriter()
+    {
+        using CliInterrupt interrupt = new();
+        WriteServer server = Revisions(EntryBody(7));
+        StalledStdin stdin = new(interrupt);
+
+        CliRun run = await CliHarness.RunAsync(
+            CliHarness.Environment(key),
+            _ => server,
+            null,
+            interrupt,
+            null,
+            null,
+            ["set", $"{Entry}/Password", "--stdin"],
+            stdin: stdin).WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.Equal(115, run.ExitCode);
+        Assert.Equal("vault: interrupted before the value was written\n", run.Stderr);
+        Assert.Empty(server.Requests);
+    }
+
+    /// <summary>
+    /// After the server answered a write with its success status, a failure
+    /// says the write was applied, so a script does not run it again.
+    /// </summary>
+    [Theory]
+    [InlineData("{}")]
+    [InlineData("""{"id":"44444444-4444-4444-8444-444444444444"}""")]
+    [InlineData("not json")]
+    public async Task ASuccessWhoseBodyCannotBeReadSaysTheWriteWasApplied(string body)
+    {
+        WriteServer server = new WriteServer().On(HttpMethod.Post, EntriesPath, WriteServer.Json(HttpStatusCode.Created, body));
+
+        CliRun run = await Run(server, null, "create", "--vault", Vault, "--template", "SecureNote", "--title", "T");
+
+        Assert.Equal(110, run.ExitCode);
+        Assert.EndsWith(
+            "; the server answered the write with its success status, so it was applied\n",
+            run.Stderr,
+            StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task AnInterruptAfterTheWriteWasAnsweredSaysItWasApplied()
+    {
+        using CliInterrupt interrupt = new();
+        WriteServer server = new WriteServer()
+            .On(HttpMethod.Get, EntryPath, WriteServer.Json(HttpStatusCode.OK, EntryBody(7)))
+            .On(HttpMethod.Put, EntryPath, (_, _) =>
+            {
+                interrupt.Raise();
+                return Task.FromResult(WriteServer.Json(HttpStatusCode.OK, $$"""{"id":"{{Entry}}","version":8}""")());
+            });
+
+        CliRun run = await CliHarness.RunAsync(
+            CliHarness.Environment(key),
+            _ => server,
+            null,
+            interrupt,
+            null,
+            null,
+            ["set", $"{Entry}/Password", "--stdin"],
+            stdin: new MemoryStream(Encoding.UTF8.GetBytes(Secret)));
+
+        Assert.Equal(115, run.ExitCode);
+        Assert.Equal(
+            "vault: interrupted before the result was written; the server answered the write with its success status, so it was applied\n",
+            run.Stderr);
+    }
+
+    /// <summary>
+    /// The retry rebuilds the whole field list from the fresh read: a field
+    /// another writer added survives, a classification it changed is the one
+    /// sent, and nothing from the first read is reused but the request shape.
+    /// </summary>
+    [Fact]
+    public async Task A412RetryRebuildsTheFieldsFromTheFreshRead()
+    {
+        string changed = $$"""
+            {"id":"{{Entry}}","vaultId":"{{Other}}","collectionId":"{{Copilot}}","template":"WebsiteLogin","version":9,
+             "createdAtUtc":"{{Time}}","updatedAtUtc":"{{Time}}","fields":[
+              {"id":"{{TitleId}}","name":"Title","sensitive":false,"value":"example.com"},
+              {"id":"{{UsernameId}}","name":"Username","sensitive":false,"value":"robin"},
+              {"id":"{{PasswordId}}","name":"Password","sensitive":true,"value":null},
+              {"id":"{{CustomId}}","name":"API key","sensitive":false,"value":"now plain"},
+              {"id":"{{NewEntry}}","name":"Added elsewhere","sensitive":true,"value":null}]}
+            """;
+        WriteServer server = new WriteServer()
+            .On(
+                HttpMethod.Get,
+                EntryPath,
+                WriteServer.Json(HttpStatusCode.OK, EntryBody(7)),
+                WriteServer.Json(HttpStatusCode.OK, changed))
+            .On(
+                HttpMethod.Put,
+                EntryPath,
+                WriteServer.Problem(412, "version-conflict"),
+                WriteServer.Json(HttpStatusCode.OK, $$"""{"id":"{{Entry}}","version":10}"""));
+
+        CliRun run = await Run(server, Secret, "set", $"{Entry}/Password", "--stdin");
+
+        Assert.Equal(0, run.ExitCode);
+        Assert.Equal(
+            """{"template":"WebsiteLogin","fields":["""
+                + Kept("Title", false, TitleId) + ","
+                + Kept("Username", false, UsernameId) + ","
+                + $$"""{"name":"Password","value":"{{Secret}}","sensitive":true,"existingFieldId":"{{PasswordId}}"},"""
+                + Kept("API key", false, CustomId) + ","
+                + Kept("Added elsewhere", true, NewEntry)
+                + "]}",
+            server.Requests[^1].Body);
+    }
+
+    /// <summary>
+    /// A field that another writer removed between the 412 and the fresh read
+    /// is absent, 106, and is not written a second time.
+    /// </summary>
+    [Fact]
+    public async Task AnUnsetWhoseFieldVanishedBeforeTheRetryIsAbsentAndWritesNoMore()
+    {
+        string without = $$"""
+            {"id":"{{Entry}}","template":"WebsiteLogin","version":9,"fields":[
+              {"id":"{{TitleId}}","name":"Title","sensitive":false,"value":"example.com"}]}
+            """;
+        WriteServer server = new WriteServer()
+            .On(
+                HttpMethod.Get,
+                EntryPath,
+                WriteServer.Json(HttpStatusCode.OK, EntryBody(7)),
+                WriteServer.Json(HttpStatusCode.OK, without))
+            .On(HttpMethod.Put, EntryPath, WriteServer.Problem(412, "version-conflict"));
+
+        CliRun run = await Run(server, null, "unset", $"{Entry}/API key");
+
+        Assert.Equal(106, run.ExitCode);
+        Assert.Single(server.Requests, request => request.Method == HttpMethod.Put);
+        Assert.DoesNotContain("may have been applied", run.Stderr, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// A 429 on a write is waited out and the same request sent again, with
+    /// the same idempotency key and body, because the server did not act on
+    /// it.
+    /// </summary>
+    [Fact]
+    public async Task A429OnACreateResendsTheSameKeyAndBody()
+    {
+        WriteServer server = new WriteServer().On(
+            HttpMethod.Post,
+            EntriesPath,
+            () =>
+            {
+                HttpResponseMessage response = WriteServer.Problem(429, "rate-limited")();
+                response.Headers.RetryAfter = new System.Net.Http.Headers.RetryConditionHeaderValue(TimeSpan.FromSeconds(1));
+                return response;
+            },
+            WriteServer.Json(HttpStatusCode.Created, $$"""{"id":"{{NewEntry}}","version":1}"""));
+
+        CliRun run = await CliHarness.RunAsync(
+            CliHarness.Environment(key),
+            _ => server,
+            null,
+            null,
+            null,
+            new RecordingTimeProvider(),
+            ["create", "--vault", Vault, "--template", "SecureNote", "--title", "T"],
+            stdin: new UnreadableStdin());
+
+        Assert.Equal(0, run.ExitCode);
+        Assert.Equal(2, server.Requests.Count);
+        Assert.Equal(server.Requests[0].IdempotencyKey, server.Requests[1].IdempotencyKey);
+        Assert.Equal(server.Requests[0].Body, server.Requests[1].Body);
+    }
+
     private static string Kept(string name, bool sensitive, string id)
     {
         return $$"""{"name":"{{name}}","value":null,"sensitive":{{(sensitive ? "true" : "false")}},"existingFieldId":"{{id}}"}""";
@@ -870,6 +1087,47 @@ public sealed class WriteCommandTests
     {
         Assert.DoesNotContain(value, run.StdoutText, StringComparison.Ordinal);
         Assert.DoesNotContain(value, run.Stderr, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// A stdin whose read ignores its cancellation token and never completes,
+    /// as the console's does while a writer holds the pipe open; the first
+    /// read raises the interrupt.
+    /// </summary>
+    private sealed class StalledStdin(CliInterrupt interrupt) : Stream
+    {
+        public override bool CanRead => true;
+
+        public override bool CanSeek => false;
+
+        public override bool CanWrite => false;
+
+        public override long Length => throw new NotSupportedException();
+
+        public override long Position
+        {
+            get => throw new NotSupportedException();
+            set => throw new NotSupportedException();
+        }
+
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            interrupt.Raise();
+            return new ValueTask<int>(new TaskCompletionSource<int>().Task);
+        }
+
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        public override void Flush()
+        {
+            // Nothing is buffered.
+        }
+
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+
+        public override void SetLength(long value) => throw new NotSupportedException();
+
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
     }
 
     private sealed class FailingStdout : Stream

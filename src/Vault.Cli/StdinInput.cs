@@ -16,6 +16,17 @@ namespace Vault.Cli;
 /// would hang an unattended caller.
 /// </para>
 /// <para>
+/// The read is abandoned when the run is interrupted, even when the stream
+/// itself ignores cancellation, as the console's does, so Ctrl+C or
+/// <c>SIGTERM</c> exits 115 while a writer holds stdin open and idle.
+/// </para>
+/// <para>
+/// Stdin that starts with a UTF-8 byte order mark is refused, for a value and
+/// for <c>vault create</c>'s JSON alike, because the mark would otherwise
+/// become the first character of a secret. Windows PowerShell 5.1 writes one
+/// with <c>Out-File -Encoding utf8</c>.
+/// </para>
+/// <para>
 /// A diagnostic never repeats anything read, because what is read is a
 /// secret. The buffer the bytes were read into is cleared once they are
 /// decoded; the decoded string is immutable, so it lives until the run ends.
@@ -29,6 +40,8 @@ internal static class StdinInput
     /// piping a whole file would send.
     /// </summary>
     public const int MaximumBytes = 64 * 1024;
+
+    private static readonly byte[] ByteOrderMark = [0xEF, 0xBB, 0xBF];
 
     private static readonly UTF8Encoding StrictUtf8 = new(
         encoderShouldEmitUTF8Identifier: false,
@@ -54,7 +67,9 @@ internal static class StdinInput
         {
             int read;
             while (length < buffer.Length
-                && (read = await stdin.ReadAsync(buffer.AsMemory(length), cancellationToken)) > 0)
+                && (read = await stdin.ReadAsync(buffer.AsMemory(length), cancellationToken)
+                    .AsTask()
+                    .WaitAsync(cancellationToken)) > 0)
             {
                 length += read;
             }
@@ -64,6 +79,14 @@ internal static class StdinInput
                 throw new CliFailure(
                     CliExitCode.Usage,
                     $"stdin holds more than the {MaximumBytes / 1024} KiB {CliArguments.StdinOption} accepts");
+            }
+
+            if (buffer.AsSpan(0, length).StartsWith(ByteOrderMark))
+            {
+                throw new CliFailure(
+                    CliExitCode.Usage,
+                    "stdin starts with a UTF-8 byte order mark, which would become part of the value;"
+                        + " write it without one");
             }
 
             return buffer[..length];
@@ -79,8 +102,10 @@ internal static class StdinInput
     /// ending removed, a line feed or a carriage return and line feed, which
     /// is what <c>echo</c>, a here-string, or PowerShell's pipeline adds. A
     /// value that should itself end in a line ending is given with two. Text
-    /// that is not UTF-8, and a value that is empty once the line ending is
-    /// removed, are refused, 100.
+    /// that is not UTF-8, and a value that is empty or only whitespace once
+    /// the line ending is removed, are refused, 100: the server stores a
+    /// value that is only whitespace as an empty one (Vault's
+    /// <c>EntryFieldValueValidator</c>), which would quietly clear the field.
     /// </summary>
     public static string Value(byte[] bytes)
     {
@@ -108,8 +133,10 @@ internal static class StdinInput
             text = text[..^1];
         }
 
-        return text.Length == 0
-            ? throw new CliFailure(CliExitCode.Usage, "stdin is empty, and a write never stores an empty value")
+        return string.IsNullOrWhiteSpace(text)
+            ? throw new CliFailure(
+                CliExitCode.Usage,
+                "stdin is empty or only whitespace, which the server would store as an empty value")
             : text;
     }
 }

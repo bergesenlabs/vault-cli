@@ -278,8 +278,7 @@ to one entry, then reads its field exactly as the id form would:
    any standard field, not only the title. So a hit is a candidate only when
    it sits exactly where the reference places it, in the collection or at the
    top of the vault, and its title equals the reference's after the same
-   normalization, with a line feed compared as the space search stores in its
-   place.
+   normalization.
 4. Each candidate's stored title is read from a redacted
    `GET /api/v1/entries/{id}`, with no `reveal`, and only an entry whose stored
    title equals the reference's exactly, character for character, remains.

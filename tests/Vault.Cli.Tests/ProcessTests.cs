@@ -318,8 +318,7 @@ public sealed class ProcessTests
     /// Started with <c>SIGHUP</c> ignored, as <c>nohup</c> starts it, the CLI
     /// leaves it ignored: a hangup sent to it neither ends it nor reaches the
     /// child, which inherits the ignored disposition, and a later
-    /// <c>SIGTERM</c> is still forwarded. <c>SIGPIPE</c>, which the runtime
-    /// keeps from ending the CLI, reaches the child not ignored.
+    /// <c>SIGTERM</c> is still forwarded.
     /// </summary>
     [LinuxFact]
     public async Task AnIgnoredHangupStaysIgnored()
@@ -332,7 +331,6 @@ public sealed class ProcessTests
             [TestChild.WaitVariable] = "1",
             [TestChild.ExitVariable] = "7",
         };
-        string cliMasks = "unread";
 
         ProcessRun run = await ProcessRun.StartAsync(
             environment,
@@ -350,7 +348,6 @@ public sealed class ProcessTests
                 }
 
                 string id = process.Id.ToString(System.Globalization.CultureInfo.InvariantCulture);
-                cliMasks = SignalMasks($"/proc/{id}/status");
                 using (Process hangup = Process.Start("kill", ["-HUP", id])!)
                 {
                     await hangup.WaitForExitAsync();
@@ -366,30 +363,9 @@ public sealed class ProcessTests
         ChildReport child = ChildReport.Read(files.ReportPath)!;
         Assert.Equal(["ready", "signal SIGTERM"], child.Events);
         string mask = child.IgnoredSignals!;
-        ulong ignored = ulong.Parse(mask, System.Globalization.NumberStyles.HexNumber, System.Globalization.CultureInfo.InvariantCulture);
-        Assert.True((ignored & 1) != 0, "The child did not inherit SIGHUP ignored: SigIgn " + mask);
-
-        // SIGPIPE is bit 13, mask 0x1000. The runtime keeps the CLI from
-        // dying on a closed pipe, and that must not reach the child, or
-        // `yes | head -1` under the CLI would print write errors.
         Assert.True(
-            (ignored & 0x1000) == 0,
-            $"The child inherited SIGPIPE ignored: SigIgn {mask}; the CLI's {cliMasks}; this test host's {SignalMasks("/proc/self/status")}");
-    }
-
-    /// <summary>The <c>SigIgn</c> and <c>SigCgt</c> lines of a status file, for a failure message.</summary>
-    private static string SignalMasks(string status)
-    {
-        try
-        {
-            return string.Join(", ", File.ReadLines(status)
-                .Where(line => line.StartsWith("SigIgn:", StringComparison.Ordinal) || line.StartsWith("SigCgt:", StringComparison.Ordinal))
-                .Select(line => line.Replace("\t", " ", StringComparison.Ordinal)));
-        }
-        catch (IOException exception)
-        {
-            return "unread (" + exception.GetType().Name + ")";
-        }
+            (ulong.Parse(mask, System.Globalization.NumberStyles.HexNumber, System.Globalization.CultureInfo.InvariantCulture) & 1) != 0,
+            "The child did not inherit SIGHUP ignored: SigIgn " + mask);
     }
 
     /// <summary>

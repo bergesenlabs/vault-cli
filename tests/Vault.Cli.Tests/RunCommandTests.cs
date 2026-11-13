@@ -14,6 +14,9 @@ namespace Vault.Cli.Tests;
 /// </summary>
 public sealed class RunCommandTests
 {
+    /// <summary>Writes the <c>SigIgn</c> mask of the process that reads it to the file in <c>$1</c>.</summary>
+    private const string ReportIgnoredSignals = "sed -n 's/^SigIgn:[[:space:]]*//p' /proc/self/status > \"$1\"";
+
     private static readonly string[] Secret = ["--secret", "DB_PASSWORD=" + RunHarness.Reference()];
 
     [Theory]
@@ -630,31 +633,65 @@ public sealed class RunCommandTests
     /// The runtime ignores <c>SIGPIPE</c> in this test host as it does in the
     /// CLI. The launcher's child starts with it at its default action, so a
     /// pipeline stops when its reader does, and the host still ignores it
-    /// once the start has returned.
+    /// once the start has returned. The child is <c>sh</c> and <c>sed</c>, not
+    /// the test child, because a .NET child's own runtime ignores
+    /// <c>SIGPIPE</c> before it could report what it inherited.
     /// </summary>
     [LinuxFact]
     public async Task TheChildStartsWithBrokenPipeAtItsDefault()
     {
-        const ulong BrokenPipe = 0x1000;
         using RunHarness harness = new();
-        Dictionary<string, string> environment = harness.ParentEnvironment();
-        string[] command = RunHarness.Child();
-        Assert.True((IgnoredSignals() & BrokenPipe) != 0, "The runtime does not ignore SIGPIPE here, so this proves nothing.");
+        Assert.True(BrokenPipeIgnored(IgnoredSignals("/proc/self/status")), "The runtime does not ignore SIGPIPE here, so this proves nothing.");
 
-        using ChildProcess child = ChildLauncher.Platform.Start(command[0], command[1..], environment);
+        using ChildProcess child = ChildLauncher.Platform.Start(
+            "/bin/sh",
+            ["-c", ReportIgnoredSignals, "sh", harness.ReportPath],
+            harness.ParentEnvironment());
         Assert.Equal(0, await child.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(30)));
 
-        string mask = ChildReport.Read(harness.ReportPath)!.IgnoredSignals!;
-        Assert.True(
-            (ulong.Parse(mask, System.Globalization.NumberStyles.HexNumber, System.Globalization.CultureInfo.InvariantCulture) & BrokenPipe) == 0,
-            "The child started with SIGPIPE ignored: SigIgn " + mask);
-        Assert.True((IgnoredSignals() & BrokenPipe) != 0, "The start left SIGPIPE at its default in the host.");
+        string mask = File.ReadAllText(harness.ReportPath).Trim();
+        Assert.False(BrokenPipeIgnored(Parse(mask)), "The child started with SIGPIPE ignored: SigIgn " + mask);
+        Assert.True(BrokenPipeIgnored(IgnoredSignals("/proc/self/status")), "The start left SIGPIPE at its default in the host.");
     }
 
-    private static ulong IgnoredSignals()
+    /// <summary>
+    /// The negative control, and the reason the launcher resets
+    /// <c>SIGPIPE</c>: a plain <see cref="Process.Start(ProcessStartInfo)"/>
+    /// from this host leaves its child with <c>SIGPIPE</c> ignored. If the
+    /// runtime ever stops passing it on, this fails and the reset can go.
+    /// </summary>
+    [LinuxFact]
+    public async Task APlainStartPassesAnIgnoredBrokenPipeOn()
     {
-        string line = File.ReadLines("/proc/self/status").First(entry => entry.StartsWith("SigIgn:", StringComparison.Ordinal));
-        return ulong.Parse(line["SigIgn:".Length..].Trim(), System.Globalization.NumberStyles.HexNumber, System.Globalization.CultureInfo.InvariantCulture);
+        using RunHarness harness = new();
+        ProcessStartInfo start = new("/bin/sh") { UseShellExecute = false };
+        foreach (string argument in new[] { "-c", ReportIgnoredSignals, "sh", harness.ReportPath })
+        {
+            start.ArgumentList.Add(argument);
+        }
+
+        using Process process = Process.Start(start)!;
+        await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(30));
+
+        string mask = File.ReadAllText(harness.ReportPath).Trim();
+        Assert.True(BrokenPipeIgnored(Parse(mask)), "A plain start already gives the child SIGPIPE at its default: SigIgn " + mask);
+    }
+
+    private static ulong IgnoredSignals(string status)
+    {
+        string line = File.ReadLines(status).First(entry => entry.StartsWith("SigIgn:", StringComparison.Ordinal));
+        return Parse(line["SigIgn:".Length..].Trim());
+    }
+
+    private static ulong Parse(string mask)
+    {
+        return ulong.Parse(mask, System.Globalization.NumberStyles.HexNumber, System.Globalization.CultureInfo.InvariantCulture);
+    }
+
+    /// <summary><c>SIGPIPE</c> is signal 13, bit 0x1000 of the mask.</summary>
+    private static bool BrokenPipeIgnored(ulong mask)
+    {
+        return (mask & 0x1000) != 0;
     }
 
     private static Dictionary<string, string> Snapshot()

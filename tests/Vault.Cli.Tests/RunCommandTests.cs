@@ -659,6 +659,9 @@ public sealed class RunCommandTests
     /// <c>SIGPIPE</c>: a plain <see cref="Process.Start(ProcessStartInfo)"/>
     /// from this host leaves its child with <c>SIGPIPE</c> ignored. If the
     /// runtime ever stops passing it on, this fails and the reset can go.
+    /// The start holds the launcher's gate, because other tests in this
+    /// host start children through the launcher at the same time, and each
+    /// sets <c>SIGPIPE</c> to its default for the moment of its start.
     /// </summary>
     [LinuxFact]
     public async Task APlainStartPassesAnIgnoredBrokenPipeOn()
@@ -670,8 +673,16 @@ public sealed class RunCommandTests
             start.ArgumentList.Add(argument);
         }
 
-        using Process process = Process.Start(start)!;
-        await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(30));
+        Process process;
+        lock (ProcessChildLauncher.StartGate)
+        {
+            process = Process.Start(start)!;
+        }
+
+        using (process)
+        {
+            await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(30));
+        }
 
         string mask = File.ReadAllText(harness.ReportPath).Trim();
         Assert.True(BrokenPipeIgnored(Parse(mask)), "A plain start already gives the child SIGPIPE at its default: SigIgn " + mask);

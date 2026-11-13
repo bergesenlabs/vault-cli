@@ -109,8 +109,13 @@ internal sealed partial class ProcessChildLauncher : ChildLauncher
     /// </summary>
     private const int SigactionSize = 512;
 
-    /// <summary>One start at a time changes the process-wide disposition.</summary>
-    private static readonly Lock StartGate = new();
+    /// <summary>
+    /// One start at a time changes the process-wide disposition. Another
+    /// start in the same process that must see the disposition as it is,
+    /// such as a test's plain <see cref="Process.Start(ProcessStartInfo)"/>,
+    /// takes it too.
+    /// </summary>
+    internal static Lock StartGate { get; } = new();
 
     public override ChildProcess Start(
         string path,

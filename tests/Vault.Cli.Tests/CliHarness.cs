@@ -71,6 +71,19 @@ internal static class CliHarness
         return RunAsync(environment, createHandler, timeout, interrupt, null, null, arguments);
     }
 
+    /// <summary>
+    /// A run whose stdout is, or is not, a terminal, for the choice between a
+    /// listing's table and its JSON.
+    /// </summary>
+    public static Task<CliRun> RunAsync(
+        IReadOnlyDictionary<string, string?> environment,
+        HttpMessageHandler handler,
+        bool stdoutIsTerminal,
+        params string[] arguments)
+    {
+        return RunAsync(environment, _ => handler, null, null, null, null, arguments, stdoutIsTerminal);
+    }
+
     public static async Task<CliRun> RunAsync(
         IReadOnlyDictionary<string, string?> environment,
         Func<IWebProxy?, HttpMessageHandler> createHandler,
@@ -78,7 +91,8 @@ internal static class CliHarness
         CliInterrupt? interrupt,
         KeyFileSystem? keyFiles,
         TimeProvider? time,
-        string[] arguments)
+        string[] arguments,
+        bool stdoutIsTerminal = false)
     {
         using MemoryStream stdout = new();
         using StringWriter stderr = new();
@@ -93,7 +107,8 @@ internal static class CliHarness
             createHandler,
             timeout ?? CliTransport.Timeout,
             keyFiles ?? KeyFileSystem.Platform,
-            time ?? TimeProvider.System));
+            time ?? TimeProvider.System,
+            stdoutIsTerminal));
 
         CliRun run = new(exitCode, stdout.ToArray(), stderr.ToString());
         AssertContract(run, environment);

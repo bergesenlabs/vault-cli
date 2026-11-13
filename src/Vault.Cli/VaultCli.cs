@@ -8,7 +8,9 @@ namespace Vault.Cli;
 /// drive the whole path with a stub handler, an injected environment, file
 /// system, clock, and timeout, and <c>Program</c> can drive it with the real
 /// ones. <see cref="CreateHandler"/> is given the proxy the environment chose,
-/// or <see langword="null"/> for none.
+/// or <see langword="null"/> for none. <see cref="StdoutIsTerminal"/> decides
+/// whether a listing is written as a table or as JSON when neither
+/// <c>--table</c> nor <c>--json</c> chose.
 /// </summary>
 internal sealed record CliInvocation(
     IReadOnlyList<string> Arguments,
@@ -19,17 +21,19 @@ internal sealed record CliInvocation(
     Func<IWebProxy?, HttpMessageHandler> CreateHandler,
     TimeSpan Timeout,
     KeyFileSystem KeyFiles,
-    TimeProvider Time);
+    TimeProvider Time,
+    bool StdoutIsTerminal = false);
 
 /// <summary>
-/// One run: parse, check, send, and either write the value or report why not.
+/// One run: parse, check, send, and either write the value or the listing, or
+/// report why not.
 /// </summary>
 /// <remarks>
 /// <para>
 /// The checks run in a fixed order, and each failure stops the run before
-/// any later step: the command line and the reference (100), the endpoint
-/// (100, then 103 for <c>http://</c>), the proxy (100), and the credential
-/// (101). The token is read only once the endpoint it would go to is known to
+/// any later step: the command line, and the reference or the query (100),
+/// the endpoint (100, then 103 for <c>http://</c>), the proxy (100), and the
+/// credential (101). The token is read only once the endpoint it would go to is known to
 /// be HTTPS and the route to it is settled, and the <c>Authorization</c>
 /// header is built only after all of them pass.
 /// </para>
@@ -124,22 +128,14 @@ internal static class VaultCli
     private static async Task<byte[]> PrepareAsync(CliInvocation invocation)
     {
         CliArguments arguments = CliArguments.Parse(invocation.Arguments);
-        if (!EntryReference.TryParse(
-                arguments.Reference,
-                arguments.Totp,
-                out EntryReference? reference,
-                out string? error))
+        EntryReference? reference = null;
+        if (arguments.Command == CliCommand.Get)
         {
-            throw new CliFailure(CliExitCode.Usage, error);
+            reference = ParseReference(arguments);
         }
-
-        if (reference.Form == EntryReferenceForm.Name)
+        else if (arguments.Query is not null && NameResolution.QueryProblem(arguments.Query) is string problem)
         {
-            throw new CliFailure(
-                CliExitCode.Usage,
-                arguments.Totp
-                    ? "name references are not supported yet; with --totp, use the entry id alone"
-                    : "name references are not supported yet; use <entry-id>/<field>");
+            throw new CliFailure(CliExitCode.Usage, problem);
         }
 
         Uri origin = CliEndpoint.Resolve(
@@ -147,28 +143,127 @@ internal static class VaultCli
             invocation.Environment(CliEndpoint.Variable));
         CliProxy? proxy = CliProxy.FromEnvironment(invocation.Environment);
         string token = CliCredential.Read(invocation.Environment, arguments.KeyFile, invocation.KeyFiles);
-        Uri requestUri = arguments.Totp
-            ? RestRequest.TotpUri(origin, reference.EntryId)
-            : RestRequest.FieldUri(origin, reference.EntryId, reference.Field!);
 
         invocation.Interrupt.Token.ThrowIfCancellationRequested();
-        byte[] body;
-        using (HttpMessageHandler handler = invocation.CreateHandler(proxy))
+        using HttpMessageHandler handler = invocation.CreateHandler(proxy);
+        RestSession session = new(
+            handler,
+            origin,
+            token,
+            invocation.Interrupt,
+            invocation.Timeout,
+            new RateLimitBudget(invocation.Time),
+            proxy);
+        bool table = arguments.Output switch
         {
-            body = await RestRequest.SendAsync(
-                handler,
-                requestUri,
-                token,
-                invocation.Interrupt,
-                invocation.Timeout,
-                new RateLimitBudget(invocation.Time),
-                proxy is not null && !proxy.IsBypassed(requestUri) ? proxy.Name : null);
+            CliOutputMode.Table => true,
+            CliOutputMode.Json => false,
+            _ => invocation.StdoutIsTerminal,
+        };
+
+        string output = arguments.Command switch
+        {
+            CliCommand.Get => await GetAsync(session, arguments, reference!),
+            CliCommand.Vaults => ListingOutput.Vaults(
+                RestBodies.Parse(
+                    await session.GetAsync(RestRequest.VaultsUri(origin)),
+                    CliJsonContext.Default.VaultListBody),
+                table),
+            CliCommand.List => await ListAsync(session, arguments, table),
+            _ => await SearchAsync(session, arguments, table),
+        };
+        return StrictUtf8.GetBytes(output);
+    }
+
+    /// <summary>
+    /// The reference, parsed, and, in the name form, checked against what
+    /// search can answer, all before the endpoint or the key is read.
+    /// </summary>
+    private static EntryReference ParseReference(CliArguments arguments)
+    {
+        if (!EntryReference.TryParse(
+                arguments.Reference!,
+                arguments.Totp,
+                out EntryReference? reference,
+                out string? error))
+        {
+            throw new CliFailure(CliExitCode.Usage, error);
         }
 
+        if (reference.Form == EntryReferenceForm.Name
+            && reference.Title!.Trim().Length > NameResolution.MaximumQueryLength)
+        {
+            throw new CliFailure(
+                CliExitCode.Usage,
+                $"the title is longer than the {NameResolution.MaximumQueryLength} characters search accepts,"
+                    + " so it cannot be resolved by name; use the id form");
+        }
+
+        return reference;
+    }
+
+    private static async Task<string> GetAsync(RestSession session, CliArguments arguments, EntryReference reference)
+    {
+        Guid entryId = reference.Form == EntryReferenceForm.Id
+            ? reference.EntryId
+            : await NameResolution.ResolveEntryAsync(session, reference);
+        byte[] body = await session.GetAsync(arguments.Totp
+            ? RestRequest.TotpUri(session.Origin, entryId)
+            : RestRequest.FieldUri(session.Origin, entryId, reference.Field!));
         string value = arguments.Totp
             ? RestBodies.TotpCode(body)
             : RestBodies.FieldValue(body);
-        return StrictUtf8.GetBytes(arguments.Newline ? value + "\n" : value);
+        return arguments.Newline ? value + "\n" : value;
+    }
+
+    private static async Task<string> ListAsync(RestSession session, CliArguments arguments, bool table)
+    {
+        ResolvedContainers containers = await NameResolution.ResolveContainersAsync(
+            session,
+            arguments.Vault,
+            arguments.Collection);
+        BoundedBody<EntrySummaryBody> body = RestBodies.Parse(
+            await session.GetAsync(RestRequest.EntriesUri(
+                session.Origin,
+                containers.VaultId,
+                containers.CollectionId,
+                arguments.Limit)),
+            CliJsonContext.Default.BoundedBodyEntrySummaryBody);
+        RequireComplete(arguments, body.Truncated, body.Limit);
+        return ListingOutput.Entries(body, table);
+    }
+
+    private static async Task<string> SearchAsync(RestSession session, CliArguments arguments, bool table)
+    {
+        ResolvedContainers containers = await NameResolution.ResolveContainersAsync(
+            session,
+            arguments.Vault,
+            arguments.Collection);
+        BoundedBody<EntryHitBody> body = RestBodies.Parse(
+            await session.GetAsync(RestRequest.SearchUri(
+                session.Origin,
+                arguments.Query!,
+                containers.VaultId,
+                containers.CollectionId,
+                arguments.Limit)),
+            CliJsonContext.Default.BoundedBodyEntryHitBody);
+        RequireComplete(arguments, body.Truncated, body.Limit);
+        return ListingOutput.Hits(body, table);
+    }
+
+    /// <summary>
+    /// With <c>--complete</c>, a result the server cut off is a failure, 112,
+    /// and nothing of it is written. The CLI never asks again for the rest.
+    /// </summary>
+    private static void RequireComplete(CliArguments arguments, bool truncated, int limit)
+    {
+        if (arguments.Complete && truncated)
+        {
+            throw new CliFailure(
+                CliExitCode.Incomplete,
+                $"the server cut the result off at the limit of {limit}, and --complete requires all of it;"
+                    + " narrow the query or raise --limit");
+        }
     }
 
     private static void Report(TextWriter stderr, string message)

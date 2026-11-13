@@ -53,6 +53,38 @@ internal static class RestRequest
         return Under(origin, $"api/v1/entries/{entryId:D}/totp");
     }
 
+    public static Uri VaultsUri(Uri origin)
+    {
+        return Under(origin, "api/v1/vaults");
+    }
+
+    /// <summary>
+    /// The redacted read of one entry. It never carries <c>reveal</c>, so the
+    /// server reads no sensitive value for it and records no disclosure.
+    /// </summary>
+    public static Uri EntryUri(Uri origin, Guid entryId)
+    {
+        return Under(origin, $"api/v1/entries/{entryId:D}");
+    }
+
+    /// <summary>
+    /// The entry listing. A parameter left <see langword="null"/> is left
+    /// out, so a listing without a vault reaches the server, which refuses it.
+    /// </summary>
+    public static Uri EntriesUri(Uri origin, Guid? vaultId, Guid? collectionId, int? limit)
+    {
+        return Under(origin, "api/v1/entries" + Query(null, vaultId, collectionId, limit));
+    }
+
+    /// <summary>
+    /// The search, with the query as an escaped query parameter, never part
+    /// of the path.
+    /// </summary>
+    public static Uri SearchUri(Uri origin, string query, Guid? vaultId, Guid? collectionId, int? limit)
+    {
+        return Under(origin, "api/v1/entries/search" + Query(query, vaultId, collectionId, limit));
+    }
+
     /// <summary>
     /// The exit code a status maps to, by the status alone, whatever the
     /// endpoint documents. 200 is the only success a read accepts.
@@ -209,6 +241,32 @@ internal static class RestRequest
     private static Uri Under(Uri origin, string relative)
     {
         return new Uri(origin.AbsoluteUri + relative, UriKind.Absolute);
+    }
+
+    private static string Query(string? query, Guid? vaultId, Guid? collectionId, int? limit)
+    {
+        List<string> parameters = [];
+        if (query is not null)
+        {
+            parameters.Add("query=" + Uri.EscapeDataString(query));
+        }
+
+        if (vaultId is Guid vault)
+        {
+            parameters.Add($"vaultId={vault:D}");
+        }
+
+        if (collectionId is Guid collection)
+        {
+            parameters.Add($"collectionId={collection:D}");
+        }
+
+        if (limit is int bound)
+        {
+            parameters.Add("limit=" + bound.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        }
+
+        return parameters.Count == 0 ? string.Empty : "?" + string.Join('&', parameters);
     }
 
     /// <summary>

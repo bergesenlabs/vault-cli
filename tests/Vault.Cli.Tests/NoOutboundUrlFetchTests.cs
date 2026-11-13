@@ -17,7 +17,7 @@ public sealed partial class NoOutboundUrlFetchTests
 {
     /// <summary>
     /// The complete set of files permitted to originate a network request.
-    /// The client's whole job is one request to the Vault origin the operator
+    /// The client's whole job is reads from the Vault origin the operator
     /// names in VAULT_URL or --url (docs/cli.md). No response, stored value,
     /// or reference can move it elsewhere, because it follows no redirect, and
     /// the only proxy it uses is the HTTPS_PROXY the operator names, through
@@ -30,8 +30,10 @@ public sealed partial class NoOutboundUrlFetchTests
             "Builds the CLI's handler: the operator's HTTPS proxy or none, no redirect, no trust override.",
         ["Vault.Cli/RestRequest.cs"] =
             "Sends the CLI's read to the operator-named origin, under fixed REST v1 paths, again only after a 429.",
+        ["Vault.Cli/RestSession.cs"] =
+            "Holds the run's handler and sends each of its reads through RestRequest to the operator-named origin.",
         ["Vault.Cli/VaultCli.cs"] =
-            "Names the handler factory the CLI's one request is sent through.",
+            "Names the handler factory every request of the run is sent through.",
     };
 
     /// <summary>

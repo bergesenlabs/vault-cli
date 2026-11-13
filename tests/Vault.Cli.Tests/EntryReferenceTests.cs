@@ -65,12 +65,13 @@ public sealed class EntryReferenceTests
 
     /// <summary>
     /// Each documented example through the whole CLI: a refused one is a
-    /// usage error, and a name reference is refused as not supported yet.
-    /// Neither sends a request.
+    /// usage error with no request, and a name reference is resolved, so its
+    /// first request is the container listing, and a vault name the key
+    /// cannot see is absent.
     /// </summary>
     [Theory]
     [MemberData(nameof(DocumentedExamples))]
-    public async Task EveryDocumentedExampleThatIsNotAnIdReferenceExits100WithNoRequest(
+    public async Task EveryDocumentedExampleThatIsNotAnIdReferenceIsRefusedOrResolvedByName(
         string text,
         bool totp,
         string expected)
@@ -81,21 +82,22 @@ public sealed class EntryReferenceTests
         }
 
         string key = CliHarness.IssuedKey();
-        StubHandler stub = StubHandler.Value("v");
+        StubHandler stub = StubHandler.Answer(HttpStatusCode.OK, "{\"items\":[]}");
         string[] arguments = totp ? ["get", "--totp", "--", text] : ["get", "--", text];
 
         CliRun run = await CliHarness.RunAsync(CliHarness.Environment(key), stub, arguments);
 
-        Assert.Equal(100, run.ExitCode);
-        Assert.Empty(stub.Requests);
-        if (expected != Refused)
+        if (expected == Refused)
         {
-            Assert.Equal(
-                totp
-                    ? "vault: name references are not supported yet; with --totp, use the entry id alone\n"
-                    : "vault: name references are not supported yet; use <entry-id>/<field>\n",
-                run.Stderr);
+            Assert.Equal(100, run.ExitCode);
+            Assert.Empty(stub.Requests);
+            return;
         }
+
+        Assert.Equal(106, run.ExitCode);
+        Assert.Equal("vault: no vault the agent key can see has that name\n", run.Stderr);
+        RecordedRequest request = Assert.Single(stub.Requests);
+        Assert.Equal($"{CliHarness.Origin}/api/v1/vaults", request.Uri.AbsoluteUri);
     }
 
     [Theory]
@@ -149,7 +151,7 @@ public sealed class EntryReferenceTests
     /// </summary>
     [Theory]
     [InlineData("not-a-guid-SECRET-MARKER/Password")]
-    [InlineData("Vault/Title-SECRET-MARKER/Password")]
+    [InlineData("Vault/Title-SECRET-MARKER/Password/extra/part")]
     [InlineData("Vault/SECRET-MARKER%zz/Password")]
     public async Task NoRefusalRepeatsTheReference(string text)
     {

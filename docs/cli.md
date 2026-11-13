@@ -1,7 +1,8 @@
 # The `vault` command-line client
 
 `vault` reads a secret from Vault into a shell script, a Dockerfile step, or a
-CI job, over the REST v1 contract in [`rest-api-v1.md`](https://github.com/bergesenlabs/vault/blob/main/docs/rest-api-v1.md) and
+CI job, and stores the secrets an agent is handed or has generated, over the
+REST v1 contract in [`rest-api-v1.md`](https://github.com/bergesenlabs/vault/blob/main/docs/rest-api-v1.md) and
 with an agent key as its only credential. What it is trusted with, how a token
 reaches it, and what its transport will and will not do are decided in
 [ADR 0015](https://github.com/bergesenlabs/vault/blob/main/docs/adr/0015-command-line-client-trust-and-distribution.md). This page
@@ -25,14 +26,17 @@ vault vaults                                   # what the key can see
 vault list --vault Personal --complete         # every entry, or exit 112
 vault search github --vault Personal           # entries matching a query
 DB_PASSWORD="$(vault get 'Personal/Work/Prod DB/Password')"   # an entry by name
+printf '%s' "$TOKEN" | vault set 'Agents/ci/Deploy/Token' --stdin   # a value from stdin
 ```
 
 ## What this release does
 
-This release has four commands. `vault get` reads one field, or one TOTP code,
+This release has eight commands. `vault get` reads one field, or one TOTP code,
 of an entry named by its identifier or by its vault and title. `vault vaults`,
 `vault list`, and `vault search` show what a key can reach without disclosing
-any secret. It takes its key from the environment, from a key file, or from
+any secret. `vault create`, `vault set`, `vault unset`, and `vault delete`
+write, with every value from stdin or from the server's generator and none
+printed. It takes its key from the environment, from a key file, or from
 Windows Credential Manager, reaches
 Vault directly or through an HTTPS proxy, and waits out a rate limit within a
 fixed budget. Each of the following arrives in a later release, and until then
@@ -412,6 +416,131 @@ A `404`, such as a vault outside the key's scope, is absent, 106, with nothing
 on stdout. A result the key may see that holds nothing is written as an empty
 list and exits 0; the exit code alone tells the two apart.
 
+## Writing: `vault create`, `vault set`, `vault unset`, and `vault delete`
+
+```text
+vault create (--vault <vault> [--collection <collection>] | --collection <collection>)
+             --template <template> --title <title> [--stdin]
+             [--generate [--style <style>] [--length <n>] [--word-count <n>]
+                         [--character-sets <set,...>] [--avoid-ambiguous]] ...
+vault set <reference> --stdin [--sensitive | --plain] ...
+vault unset <reference> ...
+vault delete <entry-reference> ...
+```
+
+```sh
+# a new site account with a password the server generates
+vault create --collection copilot --template WebsiteLogin --title example.com --generate --length 24 \
+  --stdin <<< '{"fields":[{"name":"Website","value":"https://example.com"},{"name":"Username","value":"robin"},{"name":"Notes","value":""}]}'
+# a value another command produced, kept off the command line
+some-command | vault set 'Agents/copilot/example.com/Recovery code' --stdin
+vault unset 'Agents/copilot/example.com/Recovery code'
+vault delete 'Agents/copilot/example.com'
+```
+
+**A value never comes on the command line.** It comes on stdin, or the server
+generates it, so it is never in a shell history, a process listing, or a CI
+log, and the CLI never chooses one. **No write prints a value**, a generated
+one included: `create`, `set`, and `unset` print the entry's id and its new
+version, `{"id":"...","version":2}`, and `delete` prints
+`{"id":"...","parked":true}`, each as one line of JSON ending in a line feed.
+What a write may do is bounded by the key's grant on the server, as a read is;
+the CLI adds no permission of its own and removes none.
+
+- `vault create` posts a new entry, from `POST /api/v1/entries`. `--vault`
+  and `--collection` are read as for `vault list`; with `--collection` alone,
+  the vault is the one holding that collection, found by its id or by its
+  name across every vault the key can see, which must match exactly one.
+  `--template` is sent as given (`WebsiteLogin`, `ApiCredential`,
+  `SecureNote`, `Totp`), and `--title` becomes the `Title` field.
+  With `--stdin` the other fields are read from stdin as
+  `{"fields":[{"name":"...","value":"...","sensitive":true}]}`, where
+  `sensitive` may be left out for the server's default: the template's
+  classification for a template field, and sensitive for any other. Any other
+  shape, a member the shape does not name, a value that is not a string, and a
+  field named `Title` are refused with 100 before any request. The server
+  requires every one of the template's fields, so a field with nothing in it is
+  sent as `""`.
+- `--generate` asks the server to author the template's secret field,
+  `Password` or `Secret`, which is then left out of stdin. `--style`
+  (`Characters` or `Words`), `--length`, `--word-count`, `--character-sets`
+  (any of `Lowercase`, `Uppercase`, `Digits`, `Symbols`, separated by commas),
+  and `--avoid-ambiguous` tighten it for the site it is for. Each constraint
+  needs `--generate`, and one given without it is a usage error, 100.
+  `--generate` alone sends no constraint, and the server generates with the
+  owner's stored generator preference. Whether
+  a constraint is inside the generator's policy is the server's decision, and
+  one outside it is refused, 111, never clamped. The generated value comes
+  back once, in the create's response, and the CLI drops it unread; read it
+  with `vault get <id>/Password` when it is needed.
+- Every create sends a fresh `Idempotency-Key`. The server answers the same
+  key with the same entry, so a resend within one run, after a 429 or by
+  .NET itself on a connection that closed before any response, cannot create
+  a second entry. A second run of the command is a second create.
+- `vault set <reference> --stdin` changes the field the reference names, or
+  adds it when the entry has none by that name. The name is matched as the
+  server matches it, ignoring case and the whitespace around it, and a changed
+  field keeps its stored name and its classification unless `--sensitive` or
+  `--plain` says otherwise. A new field is sensitive unless `--plain` is
+  given. The server keeps a template field's own classification whatever is
+  sent.
+- `vault unset <reference>` drops the field the reference names. An entry
+  without that field is absent, 106, and nothing is written. A field the
+  template requires is the server's to refuse, 111.
+- `vault delete <entry-reference>` names a whole entry, by
+  `<entry-id>`, `<vault>/<title>`, or `<vault>/<collection>/<title>`, with no
+  field part. REST v1 parks an agent's delete for the owner, who approves or
+  refuses it in Vault; nothing is destroyed by the CLI.
+
+**How `set`, `unset`, and `delete` keep what they do not change.** REST v1's
+`PUT` replaces the entry's whole field list, and an entry read withholds every
+sensitive value. So each reads the entry redacted, from
+`GET /api/v1/entries/{id}`, and sends every field it does not change with that
+field's id, its name, and its classification, and no value, which the server
+takes as "keep what is stored". No sensitive value is read to keep it and none
+is sent back; the redacted read still needs the key's `read`. The write
+carries `If-Match` with the version that read returned, and never moves the
+entry.
+
+**A `412` is retried.** It means the entry changed between that read and the
+write, and nothing was written. The write is built again from a fresh read,
+at most twice, and a third `412` exits 118 with nothing on stdout. No other
+refusal is retried: a `409` or a `428` is 108, and the rest map as any
+response does.
+
+**Stdin** is read to its end, in memory only, and at most 64 KiB of it; more
+is refused with 100 before any request. `set` removes exactly one trailing
+line ending, a line feed or a carriage return and line feed, which is what
+`echo`, a here-string, or PowerShell's pipeline adds, so a value that should
+itself end in one is given with two. A value that is empty or only whitespace
+once that is removed, which the server would store as an empty value, stdin
+that is not UTF-8, and stdin that starts with a UTF-8 byte order mark, are
+refused with 100, and so is a `vault create` name or value, a `vault set`
+field name, or a title on the command line, holding half a surrogate pair,
+which would reach the server as a different character. `vault unset` sends
+no field name, so one holding half a pair matches no stored field and is 106. A stdin that is a terminal is refused with 100 without being
+read, because a typed value would be echoed and an unattended run would wait
+for it. Ctrl+C or `SIGTERM` while stdin is being read exits 115. Windows
+PowerShell 5.1 sends every character outside ASCII down a pipe as `?` unless
+`$OutputEncoding = [Text.UTF8Encoding]::new($false)` is set first, and
+`Out-File -Encoding utf8` there writes a byte order mark; PowerShell 7 does
+neither.
+
+**When a write's outcome is unknown.** Once a write has been sent, a failure
+that does not settle whether the server applied it, a connection that failed,
+the 30-second budget running out, a 5xx, an answer the CLI cannot read, or an
+interrupt, keeps its usual code and adds to the stderr line that the write
+may have been applied. Check with `vault get` or `vault list` before running
+a write again; a second `create` makes a second entry. A refusal by status,
+such as a `403`, a `409`, or the third `412`, means nothing was written by
+that attempt. The one exception is .NET's own resend on a connection that
+closed before any response: if the attempt it replaced was applied, the resend
+can be refused with a `412`, and the run then reports what the fresh read
+shows, such as 106 from an `unset` whose field is already gone. A
+failure after the server answered the write with its success status, such as
+an answer whose body the CLI cannot read, or stdout failing as the result is
+written (117), says the write was applied.
+
 ## Exit codes
 
 The codes are a published interface: a number never changes meaning once
@@ -429,35 +558,36 @@ code; a test holds the two tables to the same codes and meanings.
 | Code | Meaning | Raised by |
 | --- | --- | --- |
 | 0 | Success | every command |
-| 100 | Usage error: unknown command or option, malformed reference, conflicting options, no endpoint, or a malformed endpoint | every command, including a malformed `--limit`, an empty or over-long query, and a name reference whose title is over 200 characters |
+| 100 | Usage error: unknown command or option, malformed reference, conflicting options, no endpoint, or a malformed endpoint | every command, including a malformed `--limit`, an empty or over-long query, and a name reference whose title is over 200 characters; a write for stdin that is empty or only whitespace, over 64 KiB, not UTF-8, starts with a byte order mark, is a terminal, or is not the shape `vault create` reads, including a field named `Title` |
 | 101 | Credential failure: no source, more than one source, an empty source, a key file that fails its preconditions, or a credential-store entry that is missing, unreadable, or not a key | every command, before any request, including `--key-credential` and `VAULT_AGENT_KEY_CREDENTIAL` on a platform whose store this release does not read |
 | 102 | Transport failure: connection refused, DNS failure, TLS handshake or certificate failure, timeout | every command |
 | 103 | Transport policy refusal: a plaintext endpoint, or any redirect | every command, before any connection for `http://` |
 | 104 | Authentication failure: the server answered 401 | every command |
 | 105 | Forbidden: the server answered 403 | every command |
-| 106 | Absent: the server answered 404, or a reference matched no entry or no field | every command; `vault get` also for a field that holds no value and a name reference that matches no entry; `vault list` and `vault search` for a `--vault` or `--collection` name that matches nothing |
-| 107 | Ambiguous: a reference or a container name matched more than one candidate | `vault get` for a name reference that matches more than one entry, and every command whose vault or collection name matches more than one |
-| 108 | Conflict or precondition: the server answered 409, 412, or 428 | nothing a read can raise: REST answers these only to writes, and the CLI maps them only in case |
+| 106 | Absent: the server answered 404, or a reference matched no entry or no field | every command; `vault get` also for a field that holds no value and a name reference that matches no entry; `vault unset` for a field the entry does not have; every command for a `--vault` or `--collection` that matches nothing |
+| 107 | Ambiguous: a reference or a container name matched more than one candidate | every command that takes a reference, for a name reference that matches more than one entry, and every command whose vault or collection name matches more than one |
+| 108 | Conflict or precondition: the server answered 409 or 428 | every command, by the status alone, though Vault answers 409 and 428 only to writes: `vault create` for a reached quota or an unusable generator preference, and the other write commands |
 | 109 | Rate limited: the server answered 429 after the retry cap | every command, once a 429 cannot be waited out within the budget under "Transport" |
 | 110 | Server or protocol failure: 5xx, a 1xx or success status the endpoint does not document, or a response the CLI cannot parse | every command |
-| 111 | Request refused: any other 4xx, including an oversized limit | every command, such as the 400 for `--totp` when an entry's stored seed cannot produce a code, an oversized or invalid `--limit`, and `vault list` without `--vault` |
-| 112 | Incomplete: the server marked a result truncated where a complete one was required | `vault list` and `vault search` with `--complete`, and `vault get` when the search that resolves a name reference was truncated |
+| 111 | Request refused: any other 4xx, including an oversized limit | every command, such as the 400 for `--totp` when an entry's stored seed cannot produce a code, an oversized or invalid `--limit`, `vault list` without `--vault`, and a write the server refuses as invalid, such as an unknown template, a generation constraint outside the policy, or a body over its bound |
+| 112 | Incomplete: the server marked a result truncated where a complete one was required | `vault list` and `vault search` with `--complete`, and every command that takes a reference when the search that resolves a name reference was truncated |
 | 113 | Interactive shell refused as the target | nothing yet: `vault run`, #256 |
 | 114 | Child could not be started: not found or not executable | nothing yet: `vault run`, #256 |
-| 115 | Interrupted before any child was started | every command, on Ctrl+C or `SIGTERM` before anything is written |
+| 115 | Interrupted before any child was started | every command, on Ctrl+C or `SIGTERM` before anything is written; a write interrupted in flight says it may have been applied |
 | 116 | Delivery to the child failed after it started; the child is terminated | nothing yet: `vault run`, #256 |
 | 117 | Internal error in the CLI; a started child is terminated | every command, including a write error on stdout part way through the output |
-| 118 to 124 | Reserved: never raised by this release, and kept for new conditions | nothing yet |
+| 118 | Version conflict: the server answered 412 to every attempt, because the entry changed between the read a write was built from and the write | every command, by the status alone, though Vault answers 412 only to a write that sent `If-Match`: `vault set`, `vault unset`, and `vault delete` after the write was tried three times, each from a fresh read, with nothing written; any other command after its one request, unretried |
+| 119 to 124 | Reserved: never raised by this release, and kept for new conditions | nothing yet |
 | 125 | The child ran and exited with a status from 100 to 125 | nothing yet: `vault run`, #256 |
 
 The checks run in a fixed order, and the first that fails decides the code:
-the command line, and the reference or the query (100), the endpoint (100,
-then 103 for `http://`), the proxy (100), the credential (101), then the
+the command line, and the reference or the query (100), what a write reads
+from stdin (100), the endpoint (100, then 103 for `http://`), the proxy (100), the credential (101), then the
 requests. So the key is read only once the endpoint it would go to is known to
 be HTTPS and the route to it is settled. A command that makes more than one
-request, a name lookup before a listing or a name resolution before a field
-read, stops at the first that fails, and the rate-limit budget is shared by all
-of them.
+request, a name lookup before a listing, a name resolution before a field
+read, or the read a write is built from, stops at the first that fails, and
+the rate-limit budget is shared by all of them.
 
 A revoked, expired, unknown, or emptied-grant key all exit 104 with the same
 message, because the server answers them identically and the CLI adds nothing
@@ -469,8 +599,11 @@ miss and a missing entry alike on purpose.
 The stderr line starts `vault: `, names the condition and the HTTP status, and
 then, when the server answered with a problem document, its `title`, `detail`,
 and `type`, and for an oversized limit its `maximumLimit` when that is a whole
-number. Nothing else from the response is repeated, and no diagnostic
-repeats a value typed on the command line, because a secret pasted into the
+number. Nothing else from the response is repeated, nothing read from stdin
+is repeated, and no diagnostic repeats a value typed on the command line: in
+a write's refusal, each field name the caller gave, as `vault set`'s
+reference or on `vault create`'s stdin, is replaced with `[redacted]` where
+the server quotes it, `The field "..."`, as the key is, because a secret pasted into the
 wrong place would otherwise land in a CI log. Control and formatting
 characters in the server's text are replaced with `?`, so the line stays one
 line.
@@ -507,8 +640,11 @@ line.
   run, shared by every request it makes. Vault asks for 60 seconds, so that is
   two waits. A 429 with no usable `Retry-After`, or one asking for more than is
   left, exits 109 at once rather than waiting, and the stderr line says which.
-  Ctrl+C during a wait exits 115. The CLI retries nothing else: not another
-  refusal, and not a connection that failed. Underneath, .NET's HTTP stack
+  Ctrl+C during a wait exits 115. Apart from a write's `412`, which `vault
+  set`, `vault unset`, and `vault delete` rebuild from a fresh read at most
+  twice (see "Writing"), the CLI retries nothing else: not another refusal,
+  and not a connection that failed. So one write sends at most three `PUT`s
+  or `DELETE`s, and each of those may itself be waited out on a 429. Underneath, .NET's HTTP stack
   does resend the request on a new connection by itself when a connection
   closes before any byte of a response, up to three more times on .NET 10,
   within the same attempt's 30 seconds. It goes to the same origin by the
@@ -534,7 +670,9 @@ line.
 
 ## What it never does
 
-- Accept a key or a secret on the command line.
+- Accept a key or a secret on the command line. A write takes its value from
+  stdin or the server's generator.
+- Print a value it wrote, a generated one included, or move an entry.
 - Write to disk: no cache of a key, a response, a resolved name, or an
   identifier, no temporary file, no log, no terminal title. It never writes, creates, or changes the
   permissions of a key file.
@@ -551,4 +689,5 @@ line.
 - Ask for `reveal=true`. It reads one field, or one TOTP code, per call, and
   nothing else it reads holds a secret: a name reference is resolved through
   the container listing, a search, and redacted entry reads, from which it
-  takes only the title.
+  takes only the title, and a write reads the entry redacted and keeps each
+  field it does not change by id, without reading its value.

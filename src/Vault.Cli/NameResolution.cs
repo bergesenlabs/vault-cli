@@ -99,6 +99,41 @@ internal static class NameResolution
     }
 
     /// <summary>
+    /// Resolves where <c>vault create</c> puts its entry: the vault it needs,
+    /// and the collection when one was given. With <c>--vault</c> this is
+    /// <see cref="ResolveContainersAsync"/>. With only <c>--collection</c>,
+    /// the vault is the one that holds that collection, found in
+    /// <c>GET /api/v1/vaults</c> by the collection's id, or by its name across
+    /// every vault the key can see, which must match exactly one.
+    /// </summary>
+    public static async Task<(Guid VaultId, Guid? CollectionId)> ResolveCreateTargetAsync(
+        RestSession session,
+        string? vault,
+        string? collection)
+    {
+        ArgumentNullException.ThrowIfNull(session);
+        if (vault is not null)
+        {
+            ResolvedContainers containers = await ResolveContainersAsync(session, vault, collection);
+            return (containers.VaultId!.Value, containers.CollectionId);
+        }
+
+        ArgumentNullException.ThrowIfNull(collection);
+        VaultListBody listing = await ReadVaultsAsync(session);
+        Guid? id = AsId(collection);
+        CollectionBody[] matches =
+        [
+            .. listing.Items
+                .SelectMany(item => item.Collections)
+                .Where(item => id is Guid wanted
+                    ? item.Id == wanted
+                    : string.Equals(item.Name, collection, StringComparison.Ordinal)),
+        ];
+        Guid collectionId = Single([.. matches.Select(item => item.Id)], "collection", "collections");
+        return (matches[0].VaultId, collectionId);
+    }
+
+    /// <summary>
     /// Resolves a name reference to the one entry it names, or throws the
     /// failure that stops the run before any value is read.
     /// </summary>

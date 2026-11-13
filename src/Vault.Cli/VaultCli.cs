@@ -10,7 +10,10 @@ namespace Vault.Cli;
 /// ones. <see cref="CreateHandler"/> is given the proxy the environment chose,
 /// or <see langword="null"/> for none. <see cref="StdoutIsTerminal"/> decides
 /// whether a listing is written as a table or as JSON when neither
-/// <c>--table</c> nor <c>--json</c> chose.
+/// <c>--table</c> nor <c>--json</c> chose. <see cref="OpenStdin"/> opens
+/// what <c>--stdin</c> reads, and is called only for <c>--stdin</c>, so a run
+/// without it never touches stdin, and <see cref="StdinIsTerminal"/> refuses it when a
+/// person would be typing a value into an echoing terminal.
 /// </summary>
 internal sealed record CliInvocation(
     IReadOnlyList<string> Arguments,
@@ -23,7 +26,9 @@ internal sealed record CliInvocation(
     KeyFileSystem KeyFiles,
     CredentialStore Credentials,
     TimeProvider Time,
-    bool StdoutIsTerminal = false);
+    bool StdoutIsTerminal = false,
+    Func<Stream>? OpenStdin = null,
+    bool StdinIsTerminal = false);
 
 /// <summary>
 /// One run: parse, check, send, and either write the value or the listing, or
@@ -33,8 +38,8 @@ internal sealed record CliInvocation(
 /// <para>
 /// The checks run in a fixed order, and each failure stops the run before
 /// any later step: the command line, and the reference or the query (100),
-/// the endpoint (100, then 103 for <c>http://</c>), the proxy (100), and the
-/// credential (101). The token is read only once the endpoint it would go to is known to
+/// what a write reads from stdin (100), the endpoint (100, then 103 for
+/// <c>http://</c>), the proxy (100), and the credential (101). The token is read only once the endpoint it would go to is known to
 /// be HTTPS and the route to it is settled, and the <c>Authorization</c>
 /// header is built only after all of them pass.
 /// </para>
@@ -46,6 +51,12 @@ internal sealed record CliInvocation(
 /// before the write is reported as one, whatever failure it caused. The write
 /// is the one step after which nothing can be taken back: if stdout itself
 /// fails part way, the run exits 117 and says so.
+/// </para>
+/// <para>
+/// A write is the other: once one has been sent, a failure that does not
+/// settle whether the server applied it, a lost connection, an interrupt, or
+/// an answer the CLI cannot read, says that it may have been applied, so a
+/// script checks before it runs the write again.
 /// </para>
 /// </remarks>
 internal static class VaultCli
@@ -66,10 +77,11 @@ internal static class VaultCli
     public static async Task<int> RunAsync(CliInvocation invocation)
     {
         ArgumentNullException.ThrowIfNull(invocation);
+        RunState state = new();
         byte[] output;
         try
         {
-            output = await PrepareAsync(invocation);
+            output = await PrepareAsync(invocation, state);
             if (invocation.Interrupt.IsRaised)
             {
                 throw RestRequest.Interrupted();
@@ -81,15 +93,20 @@ internal static class VaultCli
             // Raised before the value was written, so the run reports the
             // interrupt rather than whichever failure the cancellation, or a
             // read that broke as it landed, happened to produce.
-            return Fail(invocation, RestRequest.Interrupted());
+            return Fail(invocation, InDoubt(state, state switch
+            {
+                { WriteInDoubt: true } => new CliFailure(CliExitCode.Interrupted, "interrupted while a write was in flight"),
+                { WriteApplied: true } => new CliFailure(CliExitCode.Interrupted, "interrupted before the result was written"),
+                _ => RestRequest.Interrupted(),
+            }));
         }
         catch (CliFailure failure)
         {
-            return Fail(invocation, failure);
+            return Fail(invocation, InDoubt(state, failure));
         }
         catch (Exception exception)
         {
-            return Fail(invocation, Unanticipated(exception));
+            return Fail(invocation, InDoubt(state, Unanticipated(exception)));
         }
 
         try
@@ -102,12 +119,15 @@ internal static class VaultCli
         {
             return Fail(invocation, new CliFailure(
                 CliExitCode.Internal,
-                "stdout failed while the value was being written, and part of it may have reached stdout"));
+                state.Write
+                    ? "stdout failed while the result was being written, and part of it may have reached stdout;"
+                        + " the write itself was applied"
+                    : "stdout failed while the value was being written, and part of it may have reached stdout"));
         }
         catch (Exception exception)
 #pragma warning restore CA1031
         {
-            return Fail(invocation, Unanticipated(exception));
+            return Fail(invocation, InDoubt(state, Unanticipated(exception)));
         }
     }
 
@@ -123,20 +143,67 @@ internal static class VaultCli
     }
 
     /// <summary>
+    /// The failure, saying the write may have been applied when one was sent
+    /// and nothing settled whether it was, and that it was applied when the
+    /// server answered it with its success status.
+    /// </summary>
+    private static CliFailure InDoubt(RunState state, CliFailure failure)
+    {
+        return state switch
+        {
+            { WriteInDoubt: true } => new CliFailure(
+                failure.Code,
+                failure.Message + "; the write may have been applied, so check before retrying it"),
+            { WriteApplied: true } => new CliFailure(
+                failure.Code,
+                failure.Message + "; the server answered the write with its success status, so it was applied"),
+            _ => failure,
+        };
+    }
+
+    /// <summary>
     /// Everything before the write: the bytes to put on stdout, or the
     /// failure that stops the run with nothing written.
     /// </summary>
-    private static async Task<byte[]> PrepareAsync(CliInvocation invocation)
+    private static async Task<byte[]> PrepareAsync(CliInvocation invocation, RunState state)
     {
         CliArguments arguments = CliArguments.Parse(invocation.Arguments);
+        state.Write = arguments.Command is CliCommand.Create or CliCommand.Set or CliCommand.Unset or CliCommand.Delete;
         EntryReference? reference = null;
-        if (arguments.Command == CliCommand.Get)
+        if (arguments.Command is CliCommand.Get or CliCommand.Set or CliCommand.Unset or CliCommand.Delete)
         {
             reference = ParseReference(arguments);
         }
         else if (arguments.Query is not null && NameResolution.QueryProblem(arguments.Query) is string problem)
         {
             throw new CliFailure(CliExitCode.Usage, problem);
+        }
+
+        if ((arguments.Command == CliCommand.Set && !EntryWrites.IsWellFormed(reference!.Field!))
+            || (arguments.Create is CreateOptions create && !EntryWrites.IsWellFormed(create.Title)))
+        {
+            throw new CliFailure(
+                CliExitCode.Usage,
+                "a field name or a title on the command line holds half a surrogate pair, which would be sent as"
+                    + " a different character");
+        }
+
+        IReadOnlyList<FieldRequestBody> createFields = [];
+        string? value = null;
+        if (arguments.Stdin)
+        {
+            byte[] input = await StdinInput.ReadAsync(
+                invocation.OpenStdin,
+                invocation.StdinIsTerminal,
+                invocation.Interrupt.Token);
+            if (arguments.Command == CliCommand.Create)
+            {
+                createFields = EntryWrites.ParseCreateInput(input);
+            }
+            else
+            {
+                value = StdinInput.Value(input);
+            }
         }
 
         Uri origin = CliEndpoint.Resolve(
@@ -160,6 +227,7 @@ internal static class VaultCli
             invocation.Timeout,
             new RateLimitBudget(invocation.Time),
             proxy);
+        state.Session = session;
         bool table = arguments.Output switch
         {
             CliOutputMode.Table => true,
@@ -176,7 +244,16 @@ internal static class VaultCli
                     CliJsonContext.Default.VaultListBody),
                 table),
             CliCommand.List => await ListAsync(session, arguments, table),
-            _ => await SearchAsync(session, arguments, table),
+            CliCommand.Search => await SearchAsync(session, arguments, table),
+            CliCommand.Create => await EntryWrites.CreateAsync(
+                session,
+                arguments.Create!,
+                arguments.Vault,
+                arguments.Collection,
+                createFields),
+            CliCommand.Set => await EntryWrites.SetAsync(session, reference!, value!, arguments.Sensitive),
+            CliCommand.Unset => await EntryWrites.UnsetAsync(session, reference!),
+            _ => await EntryWrites.DeleteAsync(session, reference!),
         };
         return StrictUtf8.GetBytes(output);
     }
@@ -184,17 +261,22 @@ internal static class VaultCli
     /// <summary>
     /// The reference, parsed, and, in the name form, checked against what
     /// search can answer, all before the endpoint or the key is read.
+    /// <c>vault delete</c> takes a reference to a whole entry, with no field
+    /// part; every other command that takes one names a field, or uses
+    /// <c>--totp</c> in its place.
     /// </summary>
     private static EntryReference ParseReference(CliArguments arguments)
     {
-        if (!EntryReference.TryParse(
-                arguments.Reference!,
-                arguments.Totp,
-                out EntryReference? reference,
-                out string? error))
+        EntryReference? reference;
+        string? error;
+        if (arguments.Command == CliCommand.Delete
+                ? !EntryReference.TryParseEntry(arguments.Reference!, out reference, out error)
+                : !EntryReference.TryParse(arguments.Reference!, arguments.Totp, out reference, out error))
         {
-            throw new CliFailure(CliExitCode.Usage, error);
+            throw new CliFailure(CliExitCode.Usage, error ?? "the reference could not be read");
         }
+
+        ArgumentNullException.ThrowIfNull(reference);
 
         if (reference.Form == EntryReferenceForm.Name
             && reference.Title!.Trim().Length > NameResolution.MaximumQueryLength)
@@ -283,5 +365,21 @@ internal static class VaultCli
         {
             // Nowhere is left to say it; the exit code still does.
         }
+    }
+
+    /// <summary>
+    /// What the run has done so far, for the diagnostic of a failure that
+    /// ends it: whether the command writes, and the session whose write may
+    /// be in doubt.
+    /// </summary>
+    private sealed class RunState
+    {
+        public bool Write { get; set; }
+
+        public RestSession? Session { get; set; }
+
+        public bool WriteInDoubt => Session?.WriteInDoubt ?? false;
+
+        public bool WriteApplied => Session?.WriteApplied ?? false;
     }
 }

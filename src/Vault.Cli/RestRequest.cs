@@ -3,9 +3,37 @@ using System.Net.Http.Headers;
 namespace Vault.Cli;
 
 /// <summary>
-/// Sends one read to REST v1 and returns the body of a <c>200</c>, or throws
-/// the <see cref="CliFailure"/> its status, its transport, or its body maps
-/// to (ADR 0015, "Exit codes").
+/// One request to REST v1: its method and target, the one success status it
+/// accepts, and for a write its JSON body and the precondition or
+/// idempotency header that write needs.
+/// </summary>
+/// <remarks>
+/// The body is sent as it is, never logged or repeated, and only to the
+/// target, which is always under the configured origin.
+/// <see cref="Answered"/> is called as soon as the success status arrives,
+/// before the body is read, because from that moment the server has acted on
+/// the request whatever happens to the rest of the response.
+/// </remarks>
+internal sealed record RestCall(
+    HttpMethod Method,
+    Uri Uri,
+    int Success,
+    byte[]? Body = null,
+    string? IfMatch = null,
+    string? IdempotencyKey = null,
+    Action? Answered = null,
+    IReadOnlyList<string>? Redact = null)
+{
+    public static RestCall Get(Uri uri)
+    {
+        return new RestCall(HttpMethod.Get, uri, 200);
+    }
+}
+
+/// <summary>
+/// Sends one request to REST v1 and returns the body of its one documented
+/// success, or throws the <see cref="CliFailure"/> its status, its transport,
+/// or its body maps to (ADR 0015, "Exit codes").
 /// </summary>
 /// <remarks>
 /// <para>
@@ -31,6 +59,14 @@ internal static class RestRequest
     private const int ReadChunkBytes = 16 * 1024;
 
     private const string DotSegmentPadding = "%20";
+
+    private const string JsonMediaType = "application/json";
+
+    private const string IfMatchHeader = "If-Match";
+
+    private const string IdempotencyHeader = "Idempotency-Key";
+
+    private const int NoContent = 204;
 
     /// <summary>
     /// The field endpoint for one field name, sent as one escaped segment. A
@@ -86,19 +122,40 @@ internal static class RestRequest
     }
 
     /// <summary>
-    /// The exit code a status maps to, by the status alone, whatever the
-    /// endpoint documents. 200 is the only success a read accepts.
+    /// The entry collection, which a create is posted to.
+    /// </summary>
+    public static Uri CreateUri(Uri origin)
+    {
+        return Under(origin, "api/v1/entries");
+    }
+
+    /// <summary>
+    /// The exit code a status maps to for a read, by the status alone,
+    /// whatever the endpoint documents. 200 is the only success a read
+    /// accepts.
     /// </summary>
     public static CliExitCode ForStatus(int status)
     {
+        return ForStatus(status, 200);
+    }
+
+    /// <summary>
+    /// The exit code a status maps to, by the status alone, whatever the
+    /// endpoint documents. <paramref name="success"/> is the one success
+    /// status the request accepts: 200 for a read or an update, 201 for a
+    /// create, and 204 for a delete. Any other success status is 110.
+    /// </summary>
+    public static CliExitCode ForStatus(int status, int success)
+    {
         return status switch
         {
-            200 => CliExitCode.Success,
+            _ when status == success => CliExitCode.Success,
             >= 300 and < 400 => CliExitCode.TransportPolicy,
             401 => CliExitCode.Authentication,
             403 => CliExitCode.Forbidden,
             404 => CliExitCode.Absent,
-            409 or 412 or 428 => CliExitCode.Conflict,
+            409 or 428 => CliExitCode.Conflict,
+            412 => CliExitCode.VersionConflict,
             429 => CliExitCode.RateLimited,
             >= 400 and < 500 => CliExitCode.RequestRefused,
             _ => CliExitCode.ServerOrProtocol,
@@ -112,7 +169,7 @@ internal static class RestRequest
     /// direct, so that a failure to reach the proxy is reported as one rather
     /// than as a failure to reach the endpoint.
     /// </summary>
-    public static async Task<byte[]> SendAsync(
+    public static Task<byte[]> SendAsync(
         HttpMessageHandler handler,
         Uri requestUri,
         string token,
@@ -121,10 +178,29 @@ internal static class RestRequest
         RateLimitBudget budget,
         string? proxyVariable)
     {
+        return SendAsync(handler, RestCall.Get(requestUri), token, interrupt, timeout, budget, proxyVariable);
+    }
+
+    /// <summary>
+    /// Sends <paramref name="call"/> and returns the body of its success,
+    /// which is empty for a <c>204</c>. A 429 the budget admits is the only
+    /// answer that sends it again, and a 429 means the server did not act on
+    /// it, so a write is never resent after the server has acted on it.
+    /// </summary>
+    public static async Task<byte[]> SendAsync(
+        HttpMessageHandler handler,
+        RestCall call,
+        string token,
+        CliInterrupt interrupt,
+        TimeSpan timeout,
+        RateLimitBudget budget,
+        string? proxyVariable)
+    {
+        ArgumentNullException.ThrowIfNull(call);
         ArgumentNullException.ThrowIfNull(budget);
         for (int attempt = 1; ; attempt++)
         {
-            Attempt answer = await AttemptAsync(handler, requestUri, token, interrupt, timeout, proxyVariable);
+            Attempt answer = await AttemptAsync(handler, call, token, interrupt, timeout, proxyVariable);
             if (answer.Body is not null)
             {
                 return answer.Body;
@@ -153,7 +229,7 @@ internal static class RestRequest
     /// </summary>
     private static async Task<Attempt> AttemptAsync(
         HttpMessageHandler handler,
-        Uri requestUri,
+        RestCall call,
         string token,
         CliInterrupt interrupt,
         TimeSpan timeout,
@@ -164,9 +240,25 @@ internal static class RestRequest
             interrupt.Token,
             deadline.Token);
         using HttpMessageInvoker invoker = new(handler, disposeHandler: false);
-        using HttpRequestMessage request = new(HttpMethod.Get, requestUri);
+        using HttpRequestMessage request = new(call.Method, call.Uri);
         request.Headers.Authorization = new AuthenticationHeaderValue(BearerScheme, token);
         request.Headers.TryAddWithoutValidation("User-Agent", CliTransport.UserAgent);
+        if (call.IfMatch is not null)
+        {
+            request.Headers.TryAddWithoutValidation(IfMatchHeader, call.IfMatch);
+        }
+
+        if (call.IdempotencyKey is not null)
+        {
+            request.Headers.TryAddWithoutValidation(IdempotencyHeader, call.IdempotencyKey);
+        }
+
+        if (call.Body is not null)
+        {
+            request.Content = new ByteArrayContent(call.Body);
+            request.Content.Headers.ContentType = new MediaTypeHeaderValue(JsonMediaType);
+        }
+
         EndpointReach? reach = CliTransport.ReachOf(handler);
         reach?.Reset();
         bool responded = false;
@@ -176,22 +268,30 @@ internal static class RestRequest
             using HttpResponseMessage response = await invoker.SendAsync(request, linked.Token);
             responded = true;
             int status = (int)response.StatusCode;
-            CliExitCode code = ForStatus(status);
+            CliExitCode code = ForStatus(status, call.Success);
             if (code == CliExitCode.RateLimited)
             {
                 RetryConditionHeaderValue? retryAfter = response.Headers.RetryAfter;
                 return new Attempt(
                     null,
-                    await RefusalAsync(response, status, code, token, linked.Token),
+                    await RefusalAsync(response, status, code, token, call, linked.Token),
                     retryAfter);
             }
 
             if (code != CliExitCode.Success)
             {
-                throw await RefusalAsync(response, status, code, token, linked.Token);
+                throw await RefusalAsync(response, status, code, token, call, linked.Token);
             }
 
-            // Every read REST v1 answers with 200 is JSON. Anything else, a
+            call.Answered?.Invoke();
+
+            // A delete's 204 has no body, and none is read.
+            if (status == NoContent)
+            {
+                return new Attempt([], null, null);
+            }
+
+            // Every other success REST v1 answers is JSON. Anything else, a
             // captive portal's page or a site that is not Vault, is refused
             // before its body is read, so it cannot hold the CLI for the
             // budget and then be reported as a network failure.
@@ -235,7 +335,7 @@ internal static class RestRequest
 
     private static bool IsJson(MediaTypeHeaderValue? contentType)
     {
-        return string.Equals(contentType?.MediaType, "application/json", StringComparison.OrdinalIgnoreCase);
+        return string.Equals(contentType?.MediaType, JsonMediaType, StringComparison.OrdinalIgnoreCase);
     }
 
     private static Uri Under(Uri origin, string relative)
@@ -324,6 +424,7 @@ internal static class RestRequest
         int status,
         CliExitCode code,
         string token,
+        RestCall call,
         CancellationToken cancellationToken)
     {
         switch (code)
@@ -354,7 +455,10 @@ internal static class RestRequest
             // because VaultCli maps every failure under an interrupt to 115.
         }
 
-        return new CliFailure(code, ProblemReport.Describe(status, code, problem, token));
+        RefusedRequest request = call.IfMatch is not null
+            ? RefusedRequest.ConditionalWrite
+            : call.Method == HttpMethod.Get ? RefusedRequest.Read : RefusedRequest.Write;
+        return new CliFailure(code, ProblemReport.Describe(status, code, problem, token, call.Redact, request));
     }
 
     private static async Task<byte[]> ReadBodyAsync(

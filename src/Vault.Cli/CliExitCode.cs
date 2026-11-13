@@ -6,7 +6,7 @@ namespace Vault.Cli;
 /// <remarks>
 /// A script branches on these from the first release, so a number never
 /// changes meaning once released and a new condition takes the lowest spare,
-/// 118 to 124. Every failure exits with one of these, and every failure
+/// 119 to 124. Every failure exits with one of these, and every failure
 /// before the value is written leaves stdout empty; stdout itself failing
 /// during the write is the one case that cannot, and it exits 117. The codes
 /// only later commands raise are listed too, because the
@@ -40,7 +40,10 @@ internal enum CliExitCode
     /// <summary>A reference or container name matched more than one candidate (#254).</summary>
     Ambiguous = 107,
 
-    /// <summary>The server answered 409, 412, or 428. A read cannot raise it.</summary>
+    /// <summary>
+    /// The server answered 409 or 428, mapped by the status alone on every
+    /// request; Vault answers them only to writes.
+    /// </summary>
     Conflict = 108,
 
     /// <summary>The server answered 429.</summary>
@@ -69,6 +72,16 @@ internal enum CliExitCode
 
     /// <summary>A failure the CLI did not anticipate.</summary>
     Internal = 117,
+
+    /// <summary>
+    /// The server answered 412, mapped by the status alone on every request
+    /// and sent once unless the command retries it. Vault answers 412 only to
+    /// a write that sent <c>If-Match</c>, and <c>vault set</c>,
+    /// <c>vault unset</c>, and <c>vault delete</c> retry it from a fresh read
+    /// up to three tries, so from them it means the entry changed between the
+    /// read and the write every time (vault-cli#12).
+    /// </summary>
+    VersionConflict = 118,
 
     /// <summary>A child exited with a status from 100 to 125 (#256).</summary>
     ChildStatusFolded = 125,

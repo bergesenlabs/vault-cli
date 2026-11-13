@@ -3,8 +3,9 @@
 `vault`, the first-party command-line client for
 [Vault](https://github.com/bergesenlabs/vault). It calls Vault's REST v1
 API with an agent key: fetch one secret to stdout, run a child process with
-secrets in its environment, and list and search what a key can see. It holds
-no server code and takes no package.
+secrets in its environment, list and search what a key can see, and create,
+change, and delete entries with values only from stdin or the server's
+generator. It holds no server code and takes no package.
 
 [`docs/cli.md`](docs/cli.md) is the user-facing page: commands, credentials,
 transport rules, and the exit-code table scripts branch on.

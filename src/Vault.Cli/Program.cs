@@ -28,7 +28,9 @@ internal static class Program
                 KeyFileSystem.Platform,
                 CredentialStore.Platform,
                 TimeProvider.System,
-                StdoutIsTerminal: !Console.IsOutputRedirected));
+                StdoutIsTerminal: !Console.IsOutputRedirected,
+                OpenStdin: Console.OpenStandardInput,
+                StdinIsTerminal: !Console.IsInputRedirected));
         }
 #pragma warning disable CA1031 // Even a failure setting up the streams exits 117, not with a runtime crash status.
         catch (Exception exception)

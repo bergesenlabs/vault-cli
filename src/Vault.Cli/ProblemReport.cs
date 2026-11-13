@@ -46,17 +46,52 @@ internal static class ProblemReport
 
     private const string Redacted = "[redacted]";
 
+    /// <param name="redact">
+    /// Field names the caller gave a write, which REST v1 quotes when it
+    /// refuses one, as <c>The field "&lt;name&gt;" is missing or not
+    /// valid.</c> (Vault's <c>AgentProblem</c>). Each is replaced where it
+    /// appears in double quotes, the way the server quotes it, and only
+    /// there, so a name that is also an ordinary word, or a single letter,
+    /// leaves the rest of the line readable. Names are replaced before the
+    /// length cap, so a long one is matched whole. A field name typed or
+    /// piped by mistake may be a secret.
+    /// </param>
+    /// <param name="request">
+    /// What the refused request was, which words a 412: only a write that
+    /// sent <c>If-Match</c> can say the entry changed after it was read, and
+    /// only a write can say the write was refused. A 412 is mapped by its
+    /// status alone, so a read or a create answered with one is reported
+    /// without either claim.
+    /// </param>
     public static string Describe(
         int status,
         CliExitCode code,
         ProblemBody? problem,
-        string token)
+        string token,
+        IReadOnlyList<string>? redact = null,
+        RefusedRequest request = RefusedRequest.Read)
     {
+        (string Find, string Replace)[] secrets =
+        [
+            (token, Redacted),
+            .. (redact ?? [])
+                .SelectMany(text => new[] { text, text.Trim() })
+                .Where(text => !string.IsNullOrWhiteSpace(text))
+                .Distinct(StringComparer.Ordinal)
+                .OrderByDescending(text => text.Length)
+                .Select(text => ($"\"{text}\"", $"\"{Redacted}\"")),
+        ];
         string condition = code switch
         {
             CliExitCode.Forbidden => "the agent key does not hold the permission this needs",
             CliExitCode.Absent => "not found, or outside what the agent key can reach",
             CliExitCode.Conflict => "the server reported a conflict or an unmet precondition",
+            CliExitCode.VersionConflict => request switch
+            {
+                RefusedRequest.ConditionalWrite => "the entry changed after it was read, so the write was refused",
+                RefusedRequest.Write => "the server reported an unmet precondition, so the write was refused",
+                _ => "the server reported an unmet precondition",
+            },
             CliExitCode.RateLimited => "rate limited; try again later",
             CliExitCode.RequestRefused => "the server refused the request",
             _ => "the server failed or answered in a way vault does not expect",
@@ -64,9 +99,9 @@ internal static class ProblemReport
 
         StringBuilder line = new(condition);
         line.Append(CultureInfo.InvariantCulture, $" (HTTP {status})");
-        string? title = Clean(problem?.Title, token);
-        string? detail = Clean(problem?.Detail, token);
-        string? type = Clean(problem?.Type, token);
+        string? title = Clean(problem?.Title, secrets);
+        string? detail = Clean(problem?.Detail, secrets);
+        string? type = Clean(problem?.Type, secrets);
         if (title is not null)
         {
             line.Append(": ").Append(title);
@@ -118,14 +153,17 @@ internal static class ProblemReport
         }
     }
 
-    private static string? Clean(string? text, string token)
+    private static string? Clean(string? text, (string Find, string Replace)[] secrets)
     {
         if (text is null)
         {
             return null;
         }
 
-        text = text.Replace(token, Redacted, StringComparison.Ordinal);
+        foreach ((string find, string replace) in secrets)
+        {
+            text = text.Replace(find, replace, StringComparison.Ordinal);
+        }
 
         StringBuilder cleaned = new(Math.Min(text.Length, MaximumMemberLength));
         foreach (char character in text)
@@ -164,4 +202,19 @@ internal static class ProblemReport
             _ => true,
         };
     }
+}
+
+/// <summary>
+/// The kind of request a refusal answered, as far as its wording needs it.
+/// </summary>
+internal enum RefusedRequest
+{
+    /// <summary>A <c>GET</c>.</summary>
+    Read,
+
+    /// <summary>A write that sent no <c>If-Match</c>: a create.</summary>
+    Write,
+
+    /// <summary>A write that sent <c>If-Match</c>: an update or a delete.</summary>
+    ConditionalWrite,
 }

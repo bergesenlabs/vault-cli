@@ -70,6 +70,11 @@ internal sealed class ProblemBody
 [JsonSerializable(typeof(BoundedBody<EntrySummaryBody>))]
 [JsonSerializable(typeof(BoundedBody<EntryHitBody>))]
 [JsonSerializable(typeof(EntryDetailBody))]
+[JsonSerializable(typeof(CreateInputBody))]
+[JsonSerializable(typeof(CreateRequestBody))]
+[JsonSerializable(typeof(UpdateRequestBody))]
+[JsonSerializable(typeof(EntryWrittenBody))]
+[JsonSerializable(typeof(EntryRevisionBody))]
 internal sealed partial class CliJsonContext : JsonSerializerContext;
 
 /// <summary>

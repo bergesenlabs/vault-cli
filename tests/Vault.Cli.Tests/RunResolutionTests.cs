@@ -292,7 +292,9 @@ public sealed class RunResolutionTests
         string script = Path.Combine(harness.Folder, "script.sh");
         await File.WriteAllTextAsync(script, "exit 4\n");
         Assert.Equal(4, (await harness.RunAsync(RunHarness.Serving(), Secret, ["bash", script])).ExitCode);
-        Assert.Equal(4, (await harness.RunAsync(RunHarness.Serving(), Secret, ["bash", "script.sh"], workingDirectory: harness.Folder)).ExitCode);
+        Assert.Equal(
+            113,
+            (await harness.RunAsync(RunHarness.Serving(), Secret, ["bash", "missing.sh"], workingDirectory: harness.Folder)).ExitCode);
     }
 
     /// <summary>

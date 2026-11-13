@@ -43,24 +43,89 @@ fixed budget. Each of the following arrives in a later release, and until then
 is refused or absent rather than half there:
 
 - `vault run`, which places values in a child process's environment (#256),
-  with CI masking and delivery on stdin (#511);
-- release binaries (#270).
+  with CI masking and delivery on stdin (#511).
 
 There is no plaintext mode, for a local server or any other.
 
 ## Getting it
 
-Until release binaries ship, build it from a checkout with the .NET SDK that
-`global.json` pins:
+Each release is a `vMAJOR.MINOR.PATCH` tag of `bergesenlabs/vault-cli`, and
+its GitHub release carries three files, named for the version:
+
+| Asset | What it is |
+| --- | --- |
+| `vault-<version>-linux-x64` | Native AOT executable for x86-64 Linux with glibc |
+| `vault-<version>-win-x64.exe` | Self-contained, trimmed, single-file executable for x64 Windows |
+| `SHA256SUMS` | The SHA-256 of both, in `sha256sum` format |
+
+For `v0.1.0` those are `vault-0.1.0-linux-x64`, `vault-0.1.0-win-x64.exe`, and
+`SHA256SUMS`. The repository is private, so a download needs a GitHub
+credential that can read it; `gh` signed in as such an account is the simplest.
+Leave the tag off `gh release download` to take the latest release.
+
+On Linux, where each step runs only if the one before it succeeded, so a file
+that fails its checksum is never installed:
 
 ```sh
-dotnet publish src/Vault.Cli/Vault.Cli.csproj --configuration Release --output ./bin/vault-cli
+gh release download v0.1.0 --repo bergesenlabs/vault-cli --pattern 'vault-*-linux-x64' --pattern SHA256SUMS \
+  && sha256sum --check --ignore-missing SHA256SUMS \
+  && install -D -m 0755 vault-0.1.0-linux-x64 ~/.local/bin/vault \
+  && ~/.local/bin/vault --version
+```
+
+On Windows, in PowerShell, where the install is inside the branch the checksum
+decides, so it never runs after a mismatch or a missing line:
+
+```powershell
+gh release download v0.1.0 --repo bergesenlabs/vault-cli --pattern 'vault-*-win-x64.exe' --pattern SHA256SUMS
+$expected = ((Get-Content SHA256SUMS | Where-Object { $_ -like '*  vault-0.1.0-win-x64.exe' }) -split ' ')[0]
+if (-not $expected -or (Get-FileHash vault-0.1.0-win-x64.exe -Algorithm SHA256).Hash -ne $expected) {
+    throw 'SHA-256 mismatch'
+} else {
+    New-Item -ItemType Directory -Force "$env:LOCALAPPDATA\Programs\vault" | Out-Null
+    Move-Item -Force vault-0.1.0-win-x64.exe "$env:LOCALAPPDATA\Programs\vault\vault.exe"
+    & "$env:LOCALAPPDATA\Programs\vault\vault.exe" --version
+}
+```
+
+`vault --version` prints `vault <version>`, the version the user agent also
+carries, and reads no configuration.
+
+What each binary needs:
+
+- **linux-x64** needs no .NET runtime. It links against glibc. Releases are
+  built and tested on **glibc 2.39** (Ubuntu 24.04), which is the supported
+  floor; each release's notes also name the newest glibc symbol its binary
+  requires, `GLIBC_2.34` for `v0.1.0`, below which it cannot start. It also
+  loads ICU (the `libicu` package) at run time, for Unicode normalization and
+  international host names. A musl image such as Alpine is not a target.
+- **win-x64** is not native AOT, because native AOT cannot be built for
+  Windows from the Linux release runner. It bundles the .NET runtime instead,
+  so it needs nothing installed, but it is larger (about 15 MB) and starts more
+  slowly than the Linux binary. It is not Authenticode signed.
+
+**Provenance.** Every release builds each target twice from the tag's commit
+on the release runner and fails on any byte of difference. Each release's
+notes record the toolchain it was built with: the distribution, glibc, clang,
+the linker, and the .NET SDK. Running
+`.github/scripts/build-binaries.sh <version> <output>` from the tag on that
+toolchain gives the bytes `SHA256SUMS` names; native AOT links the build
+host's C runtime objects, so a different clang, linker, or distribution can
+give different `linux-x64` bytes without anything being wrong. GitHub stores
+build provenance attestations only for public repositories on this
+organization's plan, so a release of this private repository carries none;
+once the repository is public, the release attests both binaries and
+`gh attestation verify <file> --repo bergesenlabs/vault-cli` checks one.
+
+To build from a checkout instead, with the .NET SDK that `global.json` pins:
+
+```sh
+dotnet publish src/Vault.Cli/Vault.Cli.csproj --configuration Release --runtime linux-x64 --output ./bin/vault-cli
 ./bin/vault-cli/vault get <reference>
 ```
 
-or run it in place with `dotnet run --project src/Vault.Cli -- get <reference>`.
-The build needs a .NET 10 runtime on the machine that runs it; the native,
-self-contained binaries that do not are #270's.
+or run it in place with `dotnet run --project src/Vault.Cli -- get <reference>`,
+which needs a .NET 10 runtime on the machine that runs it.
 
 ## Configuration
 

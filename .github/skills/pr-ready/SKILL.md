@@ -43,7 +43,7 @@ Org runners `linux-1` (`[self-hosted, bergesen-big, Linux]`) and `windows-1` (`[
 
 ### The deployed environment
 
-None. The CLI is not deployed; release binaries are a later story.
+None. The CLI is not deployed. Release binaries come from `.github/workflows/release.yml`, which a `v*` tag push or a dispatch on `main` naming a tag runs (README, "Releases"); a pull request never runs it, so a change to it is proved by its tests (`ReleasePipelineTests`, `ReleaseScriptTests`) and by the next release.
 
 ## Phase 3 - Merge
 
@@ -67,3 +67,4 @@ None yet beyond the one fast test project; there are no integration or smoke cat
 - At merge: the same workflow on `main`.
 - On a schedule: Dependabot for NuGet and actions (`.github/dependabot.yml`).
 - On demand only: `workflow_dispatch` of `Pull Request Validation`.
+- On a `v*` tag push, or a dispatch on `main` naming a tag: `Release`, on `linux-1`.

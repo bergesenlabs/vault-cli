@@ -26,7 +26,7 @@ tracked until the move. Two things stayed behind on purpose:
 
 ## Building
 
-The SDK is pinned in `global.json` (10.0.401, no roll-forward). From the
+The SDK is pinned in `global.json` (10.0.404, no roll-forward). From the
 repository root:
 
 ```powershell
@@ -40,9 +40,20 @@ dotnet list Vault.Cli.slnx package --vulnerable --include-transitive --no-restor
 The project is AOT compatible, and warnings are errors, so anything native AOT
 could not compile fails the build. `src/Vault.Cli/packages.lock.json` holds one
 entry, `Microsoft.NET.ILLink.Tasks`, which the SDK adds for the trim and AOT
-analyzers; moving the SDK pin moves it, so regenerate the lock file with
-`dotnet restore src/Vault.Cli/Vault.Cli.csproj --force-evaluate` in the same
-change.
+analyzers. Each release target restores into its own lock file beside it,
+`packages.linux-x64.lock.json` (which adds the native AOT compiler packages)
+and `packages.win-x64.lock.json`. Moving the SDK pin moves all three, so
+regenerate them in the same change:
+
+```powershell
+dotnet restore --force-evaluate
+dotnet restore src/Vault.Cli/Vault.Cli.csproj -p:RuntimeIdentifier=linux-x64 --force-evaluate
+dotnet restore src/Vault.Cli/Vault.Cli.csproj -p:RuntimeIdentifier=win-x64 --force-evaluate
+```
+
+`-p:RuntimeIdentifier` and not `--runtime`: `dotnet restore --runtime` sets
+the plural `RuntimeIdentifiers`, which the per-target settings in the project
+file do not key on, and would rewrite the default lock file instead.
 
 ## CI
 
@@ -51,6 +62,29 @@ with that machine: `linux-1` (WSL, `runs-on: [self-hosted, bergesen-big, Linux]`
 runs the whole gate, and `windows-1` (`[self-hosted, bergesen-big, Windows]`)
 builds and runs the test project again on Windows, where the Credential
 Manager source and the other Windows-only tests run rather than skip.
+
+## Releases
+
+A `vMAJOR.MINOR.PATCH` tag push runs `.github/workflows/release.yml` on
+`linux-1`, and so does a manual dispatch on `main` naming an existing tag. It
+builds `linux-x64` as native AOT and `win-x64` as the self-contained, trimmed,
+single-file build cross-published from Linux, twice each, fails on any byte of
+difference, checks the tag still names the commit it built and that the
+output holds nothing but the binaries, and attaches `vault-<version>-linux-x64`,
+`vault-<version>-win-x64.exe`, and `SHA256SUMS` to the tag's release.
+`docs/cli.md` "Getting it" is how to download and verify them. The version is
+the tag's: `<Version>` in the project file is only what a local build reports.
+
+To release, tag `main` and push the tag:
+
+```sh
+git tag v0.1.1 origin/main
+git push origin v0.1.1
+```
+
+Native AOT needs `clang` and the zlib headers on `linux-1`
+(`apt-get install clang zlib1g-dev` in its WSL distro), and the build fails
+naming whichever is missing rather than shipping another kind of binary.
 
 ## Writing
 

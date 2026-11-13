@@ -33,6 +33,40 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
 
+  <!--
+    The two release targets, ADR 0015 "Packaging and distribution" and its
+    note of 2026-11-13. Both are set by the runtime identifier the release
+    workflow publishes with, so a build or test without one is unchanged.
+
+    linux-x64 is native AOT, which needs clang and the zlib headers on the
+    build host and links against glibc. win-x64 is the self-contained,
+    trimmed, single-file build, cross-published from Linux because native AOT
+    cannot cross-compile between operating systems.
+
+    Neither ships symbols: DebugType none leaves no pdb beside the managed
+    build, and StripSymbols keeps the AOT binary's symbols out of it. The
+    release inspects the output and fails on any symbol file.
+
+    Each target restores into its own lock file, because each brings a
+    different set of packs: native AOT the ILCompiler packages, the
+    self-contained build none. One lock file for both would fail locked-mode
+    restore for whichever target it was not written for.
+  -->
+  <PropertyGroup Condition="'$(RuntimeIdentifier)' == 'linux-x64'">
+    <PublishAot>true</PublishAot>
+    <StripSymbols>true</StripSymbols>
+    <DebugType>none</DebugType>
+    <NuGetLockFilePath>packages.linux-x64.lock.json</NuGetLockFilePath>
+  </PropertyGroup>
+
+  <PropertyGroup Condition="'$(RuntimeIdentifier)' == 'win-x64'">
+    <SelfContained>true</SelfContained>
+    <PublishSingleFile>true</PublishSingleFile>
+    <PublishTrimmed>true</PublishTrimmed>
+    <DebugType>none</DebugType>
+    <NuGetLockFilePath>packages.win-x64.lock.json</NuGetLockFilePath>
+  </PropertyGroup>
+
   <ItemGroup>
     <InternalsVisibleTo Include="Vault.Cli.Tests" />
   </ItemGroup>

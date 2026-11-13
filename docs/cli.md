@@ -667,14 +667,19 @@ directory part is a path. Any other name is looked up in `PATH`: on Linux and
 macOS in each entry in turn, an empty entry being the working directory,
 passing over files the kernel says this process may not execute; on Windows
 in each entry, as
-given and then with each `PATHEXT` extension, as PowerShell does, so `python`
-finds `python.exe`. On Windows the working directory is not searched unless
-`PATH` names it, so a `python.exe` dropped beside a script cannot stand in for
-the real one, and only an `.exe` or `.com` file is started. A `.bat` or `.cmd`
-file is refused with 114, because Windows runs it through `cmd.exe`, which
-reads its arguments by quoting rules of its own, so an argument could become
-another command; write `cmd /c deploy.cmd ...` where that is meant (`cmd //c`
-in Git Bash). A command
+given and then with each `PATHEXT` extension, so `python` finds `python.exe`,
+and the first match decides, as in PowerShell. On Windows the working
+directory is not searched unless `PATH` names it, so a `python.exe` dropped
+beside a script cannot stand in for the real one, and only an `.exe` or
+`.com` file is started. A `.bat` or `.cmd` file is refused with 114, because
+Windows runs it through `cmd.exe`, which reads its arguments by quoting rules
+of its own, so an argument could become another command; write
+`cmd /c deploy.cmd ...` where that is meant (`cmd //c` in Git Bash). Any
+other first match, such as a `.vbs`, `.js`, or `.py` file that `PATHEXT`
+lists, is refused with 114 too, with its extension named, rather than passed
+over for a program in a later folder; name the program that runs it, as in
+`python sync.py`. A name found by its 8.3 short form, such as `POWERS~1`, is
+judged by its long name. A command
 that is not found or not executable exits 114 with no child. One case is
 found only at the start, after the values have been read: a file the kernel
 will not run as it stands, such as a script without a `#!` line, which a shell
@@ -738,14 +743,17 @@ and nothing under `/dev`, `/proc`, or `/sys` qualifies, so `bash /dev/stdin`,
 a socket, or a device node elsewhere has no size and is refused by the same
 test, as is an empty script, which would do nothing. On Windows a device name
 such as `CON`, `CONIN$`, or `NUL`, with or without an extension, and a `\\.\`
-or `\\?\` path are refused. A script that does not exist is refused with 113
+or `\\?\` path are refused, and so is a link Git Bash, MSYS2, or Cygwin
+follows where Windows does not: a file with the System attribute, a `.lnk`
+file, or a file that starts as either does, which is what `ln -s /dev/tty`
+and `mkfifo` make there. A script that does not exist is refused with 113
 as well, not 114, because it is the shell, which does exist, that would be
 started. The check runs with the others before the first value is read.
 
 Arguments after the command or the script are the child's own. Everything
 else is refused: no command at all, any other option, a long option, an option
 glued to another or to its value (`-ec`, `-oerrexit`, `/q/c`, `-Command:x`),
-an abbreviation not listed, and `-NoExit` or `-Interactive`. So
+an abbreviation not listed, `-NoExit` or `-Interactive`, and BusyBox given an option or another `busybox` name as its applet (`busybox busybox sh`, busybox-w32's `busybox64 --busybox sh`), since BusyBox then takes the applet from a later argument. So
 `bash -c 'make test'`, `bash -eu deploy.sh`, `bash -o pipefail -c '<command>'`,
 `cmd /d /c deploy.cmd`, and `pwsh -NoProfile -File sync.ps1` run, and `bash`,
 `bash -i`, `bash -s`, `bash -ec '<command>'`, `bash --norc script.sh`,
@@ -754,6 +762,13 @@ are refused. What the list guarantees is that every form it lets through is
 one of these spellings, compared exactly, with a command or a script that
 passes the two checks above; that each spelling does what the shell's own
 documentation says is taken from that documentation.
+
+The rule is a guard against starting an interactive shell by mistake, not a
+security boundary. A child given the values can do anything with them, and
+these are not detected: a shell started by another program, such as
+`env bash`, `sudo -E bash`, `nohup bash`, `script`, `tmux`, or a script that
+runs `exec bash -i`; a renamed or hard-linked copy of a shell; and any
+launcher not named above.
 
 `--allow-interactive-shell` overrides the refusal for one invocation. It has
 no environment variable and no configuration form, so it has to be written

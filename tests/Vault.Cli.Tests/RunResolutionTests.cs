@@ -143,9 +143,10 @@ public sealed class RunResolutionTests
 
     /// <summary>
     /// The Windows search: a bare name tries each <c>PATHEXT</c> extension in
-    /// each <c>PATH</c> directory, skips a file Windows cannot start in favour
-    /// of a later program, and never searches the working directory on its
-    /// own. These touch only the file system, so they run on every platform,
+    /// each <c>PATH</c> directory, passes over a file whose extension is not
+    /// in <c>PATHEXT</c>, refuses a first match that is not an <c>.exe</c> or
+    /// a <c>.com</c> rather than looking further, and never searches the
+    /// working directory on its own. These touch only the file system, so they run on every platform,
     /// with lower-case extensions so a case-sensitive file system finds the
     /// same files.
     /// </summary>
@@ -182,6 +183,15 @@ public sealed class RunResolutionTests
             Refused(Path.Combine(first, "tool"), path, work, ".txt"));
         Assert.StartsWith("the command is a batch file", Refused("deploy", path, work), StringComparison.Ordinal);
         Assert.StartsWith("the command is a batch file", Refused("deploy.cmd", path, work), StringComparison.Ordinal);
+
+        // The first PATHEXT match decides, as in PowerShell: a .py the
+        // machine's PATHEXT lists is refused, not passed over for the .com
+        // and .exe in the next folder.
+        Assert.StartsWith(
+            "the command is a .py file, which Windows opens with the program its type is associated with",
+            Refused("tool", path, work, ".py;.com;.exe;.bat;.cmd"),
+            StringComparison.Ordinal);
+        Assert.StartsWith("the command is a .py file", Refused("only", path, work, ".com;.exe;.py"), StringComparison.Ordinal);
     }
 
     /// <summary>
@@ -366,6 +376,104 @@ public sealed class RunResolutionTests
         StubHandler stub = RunHarness.Serving();
         RunOutcome run = await harness.RunAsync(stub, Secret, ["powershell", "-NoProfile", "-File", "CON"]);
         Assert.Equal(113, run.ExitCode);
+        Assert.Empty(stub.Requests);
+    }
+
+    /// <summary>
+    /// Git Bash, MSYS2, and Cygwin store a symbolic link or a FIFO as a file
+    /// Windows reads as ordinary: a small file with the System attribute
+    /// holding a <c>!&lt;symlink&gt;</c> cookie, or a <c>.lnk</c> shell link.
+    /// Their shells follow it to <c>/dev/tty</c> or a FIFO, so none is a
+    /// script. These are made directly, so the test needs no Git Bash.
+    /// </summary>
+    [WindowsFact]
+    public async Task OnWindowsALinkThePosixLayerFollowsIsNoScript()
+    {
+        using RunHarness harness = new();
+        string work = harness.Folder;
+        await File.WriteAllTextAsync(Path.Combine(work, "script.sh"), "exit 0\n");
+        byte[] utf16Target = System.Text.Encoding.Unicode.GetBytes("/dev/tty\0");
+        await File.WriteAllBytesAsync(Path.Combine(work, "system.sh"), [.. "!<symlink>"u8, 0xFF, 0xFE, .. utf16Target]);
+        File.SetAttributes(Path.Combine(work, "system.sh"), FileAttributes.System);
+        await File.WriteAllTextAsync(Path.Combine(work, "marked.sh"), "exit 0\n");
+        File.SetAttributes(Path.Combine(work, "marked.sh"), FileAttributes.System);
+        await File.WriteAllBytesAsync(Path.Combine(work, "cookie.sh"), [.. "!<symlink>/dev/tty"u8, 0]);
+        await File.WriteAllBytesAsync(Path.Combine(work, "utf16.sh"), [0xFF, 0xFE, .. System.Text.Encoding.Unicode.GetBytes("!<symlink>/dev/tty")]);
+        await File.WriteAllBytesAsync(Path.Combine(work, "header.sh"), [0x4C, 0x00, 0x00, 0x00, 0x01, 0x14, 0x02, 0x00]);
+        await File.WriteAllTextAsync(Path.Combine(work, "t.sh.lnk"), "exit 0\n");
+
+        try
+        {
+            Assert.True(InteractiveShell.IsScriptFile("script.sh", work));
+            foreach (string refused in new[] { "system.sh", "marked.sh", "cookie.sh", "utf16.sh", "header.sh", "t.sh.lnk", "t.sh" })
+            {
+                Assert.False(InteractiveShell.IsScriptFile(refused, work), refused);
+            }
+        }
+        finally
+        {
+            File.SetAttributes(Path.Combine(work, "system.sh"), FileAttributes.Normal);
+            File.SetAttributes(Path.Combine(work, "marked.sh"), FileAttributes.Normal);
+        }
+    }
+
+    /// <summary>
+    /// The same links made by Git Bash itself: <c>ln -s /dev/tty</c> by
+    /// default and with <c>MSYS=winsymlinks:lnk</c>, and <c>mkfifo</c>. None
+    /// is a script, under the name a user would type or the file on disk.
+    /// Skipped where Git for Windows is not installed.
+    /// </summary>
+    [GitBashFact]
+    public async Task OnWindowsLinksGitBashMakesAreNoScript()
+    {
+        using RunHarness harness = new();
+        string work = harness.Folder;
+        try
+        {
+            await GitBash.RunAsync(work, null, "ln", "-s", "/dev/tty", "t.sh");
+            await GitBash.RunAsync(work, "winsymlinks:lnk", "ln", "-s", "/dev/tty", "u.sh");
+            await GitBash.RunAsync(work, null, "mkfifo", "f.sh");
+
+            string[] names = ["t.sh", "t.sh.lnk", "u.sh", "u.sh.lnk", "f.sh", "f.sh.lnk"];
+            Assert.True(
+                names.Count(name => Path.Exists(Path.Combine(work, name))) >= 3,
+                "Git Bash made fewer files than expected: " + string.Join(", ", Directory.GetFileSystemEntries(work).Select(Path.GetFileName)));
+            foreach (string name in names)
+            {
+                Assert.False(InteractiveShell.IsScriptFile(name, work), name);
+            }
+        }
+        finally
+        {
+            // Git Bash marks its link files read-only or system, which the
+            // harness could not delete.
+            foreach (string file in Directory.GetFiles(work))
+            {
+                File.SetAttributes(file, FileAttributes.Normal);
+            }
+        }
+    }
+
+    /// <summary>
+    /// A shell found on <c>PATH</c> by its 8.3 short name is still seen by
+    /// its long one, so <c>POWERS~1 -NoExit</c> is refused as
+    /// <c>powershell -NoExit</c> is. Skipped where the volume makes no short
+    /// names.
+    /// </summary>
+    [ShortNameFact]
+    public async Task OnWindowsAShortNameOnPathIsSeenByItsLongName()
+    {
+        using RunHarness harness = new();
+        string bin = Folder(harness, "bin");
+        string shell = Path.Combine(bin, "powershell.exe");
+        File.Copy(Path.Combine(Environment.SystemDirectory, "where.exe"), shell);
+        string shortName = Path.GetFileNameWithoutExtension(WindowsShortNames.Of(shell));
+        Assert.False(string.Equals("powershell", shortName, StringComparison.OrdinalIgnoreCase), "No short name: " + shortName);
+
+        Assert.Equal("powershell", InteractiveShell.Name(Resolve(shortName, bin, harness.Folder).Canonical, windows: true));
+        StubHandler stub = RunHarness.Serving();
+        RunOutcome run = await harness.RunAsync(stub, Secret, [shortName, "-NoExit"], OnPath(bin));
+        Assert.True(run.ExitCode == 113, $"{shortName}: exited {run.ExitCode}. {run.Stderr}");
         Assert.Empty(stub.Requests);
     }
 

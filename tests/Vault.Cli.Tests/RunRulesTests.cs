@@ -354,9 +354,33 @@ public sealed class RunRulesTests
     [InlineData("busybox", "busybox", "sh -oi errexit", "sh")]
     [InlineData("busybox", "busybox", "ash -ox errexit", "ash")]
     [InlineData("sh", "busybox", "-oi errexit", "sh")]
+
+    // Review round 10: BusyBox sends a busybox* applet back to its own
+    // dispatcher, and busybox-w32 skips --busybox.
+    [InlineData("busybox", "busybox", "busybox sh", "busybox")]
+    [InlineData("busybox", "busybox", "busybox sh -c true", "busybox")]
+    [InlineData("busybox64", "busybox64", "--busybox sh", "busybox")]
+    [InlineData("busybox64", "busybox64", "--busybox SH.EXE", "busybox")]
+    [InlineData("busybox", "busybox", "BusyBox64 sh", "busybox")]
+    [InlineData("busybox", "busybox", "/bin/busybox sh", "busybox")]
+    [InlineData("busybox", "busybox", "--help", "busybox")]
     public void EitherNameMakesItAShell(string started, string canonical, string arguments, string? refusal)
     {
         Assert.Equal(refusal, InteractiveShell.Refusal(started, canonical, Split(arguments), windows: false));
+    }
+
+    /// <summary>
+    /// On Windows busybox-w32 reads its applet in lower case and without
+    /// <c>.exe</c>, so <c>SH.EXE</c> is the shell and <c>BUSYBOX64.EXE</c>
+    /// its dispatcher.
+    /// </summary>
+    [Fact]
+    public void OnWindowsBusyBoxReadsItsAppletAsBusyBoxW32Does()
+    {
+        Assert.Equal("sh", InteractiveShell.Refusal("busybox64", "busybox64", ["SH.EXE"], windows: true));
+        Assert.Null(InteractiveShell.Refusal("busybox64", "busybox64", ["SH.EXE", "-c", "exit"], windows: true));
+        Assert.Equal("busybox", InteractiveShell.Refusal("busybox64", "busybox64", ["BUSYBOX64.EXE", "sh"], windows: true));
+        Assert.Equal("busybox", InteractiveShell.Refusal("busybox64", "busybox64", ["--busybox", "SH.EXE"], windows: true));
     }
 
     /// <summary>
@@ -594,6 +618,28 @@ public sealed class RunRulesTests
     public void WindowsDeviceNames(string path, bool device)
     {
         Assert.Equal(device, InteractiveShell.NamesWindowsDevice(path));
+    }
+
+    /// <summary>
+    /// The first bytes of a link Git Bash, MSYS2, or Cygwin stores as a
+    /// file: the <c>!&lt;symlink&gt;</c> cookie in ASCII or after a UTF-16LE
+    /// byte order mark, and a shell link's header; a script is neither.
+    /// </summary>
+    [Theory]
+    [InlineData("!<symlink>/dev/tty", true)]
+    [InlineData("!<symlink>ÿþ/\0d\0e\0v\0", true)]
+    [InlineData("ÿþ!\0<\0s\0y\0m\0l\0i\0n\0k\0>\0/\0", true)]
+    [InlineData("L\0\0\0\u0001\u0014\u0002\0", true)]
+    [InlineData("#!/bin/sh\nexit 0\n", false)]
+    [InlineData("exit 0", false)]
+    [InlineData("ÿþe\0x\0i\0t\0", false)]
+    [InlineData("ÿþ!\0<\0s\0y\0m\0", false)]
+    [InlineData("!<symlin", false)]
+    [InlineData("L\0\0", false)]
+    [InlineData("", false)]
+    public void APosixLayerLinkIsKnownByItsFirstBytes(string latin1, bool link)
+    {
+        Assert.Equal(link, InteractiveShell.StartsLikeAPosixLayerLink(System.Text.Encoding.Latin1.GetBytes(latin1)));
     }
 
     [Theory]

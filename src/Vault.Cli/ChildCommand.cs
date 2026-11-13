@@ -34,7 +34,12 @@ internal sealed record ResolvedCommand(string Path, string Canonical);
 /// <c>.bat</c> or <c>.cmd</c> file is refused, because Windows starts one
 /// through <c>cmd.exe</c>, which reads its arguments by different quoting
 /// rules from the ones every argument is written in, so an argument could be
-/// read as more commands; <c>cmd /c</c> runs one where that is meant.
+/// read as more commands; <c>cmd /c</c> runs one where that is meant. Any
+/// other <c>PATHEXT</c> match, such as a <c>.vbs</c> or a <c>.py</c> file, is
+/// refused as well when it is the first match, rather than passed over for a
+/// program in a later folder, because the first match is what PowerShell
+/// would run. An executable's canonical name has its 8.3 short names
+/// expanded, so <c>POWERS~1</c> is seen as <c>powershell</c>.
 /// </para>
 /// </remarks>
 internal static partial class ChildCommand
@@ -127,7 +132,9 @@ internal static partial class ChildCommand
                 string extension = System.IO.Path.GetExtension(match);
                 if (WindowsExecutables.Contains(extension, StringComparer.OrdinalIgnoreCase))
                 {
-                    return new ResolvedCommand(match, LinkTarget(match));
+                    // The long name, so an 8.3 spelling such as POWERS~1
+                    // cannot hide a shell's name from the shell rule.
+                    return new ResolvedCommand(match, LongPath(LinkTarget(match)));
                 }
 
                 if (WindowsBatchFiles.Contains(extension, StringComparer.OrdinalIgnoreCase))
@@ -138,6 +145,14 @@ internal static partial class ChildCommand
                             + " own, so an argument could be read as another command; start it with cmd /c where"
                             + " that is meant");
                 }
+
+                // The first match decides, as in PowerShell: a script a later
+                // folder's program would have run is not passed over.
+                throw new CliFailure(
+                    CliExitCode.ChildNotStarted,
+                    $"the command is a {extension.ToLowerInvariant()} file, which Windows opens with the program its"
+                        + " type is associated with rather than starting it; vault run starts only an .exe or a .com"
+                        + " file, so name the program that runs it");
             }
 
             if (notExecutable is null && File.Exists(basePath))
@@ -196,6 +211,31 @@ internal static partial class ChildCommand
             }
         }
     }
+
+    /// <summary>
+    /// A Windows path with every 8.3 short name expanded to its long name,
+    /// or the path as given where it has none, or off Windows.
+    /// </summary>
+    private static string LongPath(string path)
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return path;
+        }
+
+        char[] buffer = new char[512];
+        uint length = GetLongPathName(path, buffer, (uint)buffer.Length);
+        if (length > buffer.Length)
+        {
+            buffer = new char[length];
+            length = GetLongPathName(path, buffer, (uint)buffer.Length);
+        }
+
+        return length == 0 || length > buffer.Length ? path : new string(buffer, 0, (int)length);
+    }
+
+    [LibraryImport("kernel32.dll", EntryPoint = "GetLongPathNameW", StringMarshalling = StringMarshalling.Utf16)]
+    private static partial uint GetLongPathName(string shortPath, [Out] char[] longPath, uint length);
 
     /// <summary>
     /// The file a path names once every link is followed. A reparse point

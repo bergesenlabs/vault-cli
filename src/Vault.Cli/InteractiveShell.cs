@@ -31,6 +31,14 @@ namespace Vault.Cli;
 /// what the shell's documentation says is taken from that documentation.
 /// <c>--allow-interactive-shell</c> is there for a form it does not list.
 /// </para>
+/// <para>
+/// It is a guard against starting an interactive shell by mistake, not a
+/// security boundary: a child given the values can do anything with them,
+/// and a shell started by another program (<c>env bash</c>,
+/// <c>sudo -E bash</c>, <c>nohup bash</c>, <c>script</c>, <c>tmux</c>, a
+/// script that runs <c>exec bash -i</c>), a renamed or hard-linked copy of a
+/// shell, and any other launcher are not detected.
+/// </para>
 /// <list type="bullet">
 /// <item>POSIX shells: leading <c>-</c> clusters of <c>e</c>, <c>u</c>,
 /// <c>x</c>, and <c>v</c> only, and <c>-o name</c> or <c>+o name</c> as two
@@ -150,7 +158,7 @@ internal static class InteractiveShell
         Func<string, bool> script = isScript ?? (_ => true);
         if (IsBusyBox(startedName) || IsBusyBox(canonicalName))
         {
-            return BusyBoxRefusal(startedName, arguments, script);
+            return BusyBoxRefusal(startedName, arguments, windows, script);
         }
 
         foreach (string name in new[] { startedName, canonicalName }.Distinct(StringComparer.Ordinal))
@@ -221,7 +229,10 @@ internal static class InteractiveShell
     /// a socket, or a device node elsewhere has no size, so the non-empty
     /// test refuses it too, and an empty script, which would do nothing, is
     /// refused with it. On Windows a device name such as <c>NUL</c> or
-    /// <c>CON</c>, or a <c>\\.\</c> or <c>\\?\</c> path, is refused.
+    /// <c>CON</c>, or a <c>\\.\</c> or <c>\\?\</c> path, is refused, and so is
+    /// a link Git Bash, MSYS2, or Cygwin follows where Windows does not
+    /// (<see cref="IsPosixLayerLink"/>), since <c>ln -s /dev/tty</c> and
+    /// <c>mkfifo</c> there make one.
     /// </summary>
     public static bool IsScriptFile(string script, string workingDirectory)
     {
@@ -243,7 +254,7 @@ internal static class InteractiveShell
                 }
 
                 string target = File.ResolveLinkTarget(full, returnFinalTarget: true)?.FullName ?? full;
-                return !NamesWindowsDevice(target) && IsNonEmptyFile(target);
+                return !NamesWindowsDevice(target) && IsNonEmptyFile(target) && !IsPosixLayerLink(target);
             }
 
             string? real = ChildCommand.RealPath(Path.Combine(workingDirectory, script));
@@ -293,6 +304,56 @@ internal static class InteractiveShell
         return file.Exists && !file.Attributes.HasFlag(FileAttributes.Directory) && file.Length > 0;
     }
 
+    /// <summary>
+    /// Whether a Windows file is a link that Git Bash, MSYS2, or Cygwin
+    /// follows and Windows does not: a file with the System attribute, which
+    /// is how they mark a symbolic link they store as a file; a shell link,
+    /// by its <c>.lnk</c> name, which they also use for a link or a FIFO; or
+    /// a file whose first bytes are either one's content.
+    /// </summary>
+    private static bool IsPosixLayerLink(string path)
+    {
+        if (path.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase)
+            || File.GetAttributes(path).HasFlag(FileAttributes.System))
+        {
+            return true;
+        }
+
+        Span<byte> head = stackalloc byte[64];
+        using FileStream stream = new(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        int read = stream.ReadAtLeast(head, head.Length, throwOnEndOfStream: false);
+        return StartsLikeAPosixLayerLink(head[..read]);
+    }
+
+    /// <summary>
+    /// Whether a file's first bytes are a Cygwin or MSYS symbolic link's
+    /// <c>!&lt;symlink&gt;</c> cookie, in ASCII or, after a UTF-16LE byte
+    /// order mark, in UTF-16LE, or a shell link's header, <c>4C 00 00 00</c>.
+    /// </summary>
+    public static bool StartsLikeAPosixLayerLink(ReadOnlySpan<byte> head)
+    {
+        ReadOnlySpan<byte> cookie = "!<symlink>"u8;
+        if (head.StartsWith(cookie) || head.StartsWith((ReadOnlySpan<byte>)[0x4C, 0x00, 0x00, 0x00]))
+        {
+            return true;
+        }
+
+        if (!head.StartsWith((ReadOnlySpan<byte>)[0xFF, 0xFE]) || head.Length < 2 + (cookie.Length * 2))
+        {
+            return false;
+        }
+
+        for (int index = 0; index < cookie.Length; index++)
+        {
+            if (head[2 + (index * 2)] != cookie[index] || head[3 + (index * 2)] != 0)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
     private static bool UnderPseudoFileSystem(string real)
     {
         foreach (string root in new[] { "/dev", "/proc", "/sys" })
@@ -315,7 +376,16 @@ internal static class InteractiveShell
         return name.StartsWith(BusyBox, StringComparison.Ordinal);
     }
 
-    private static string? BusyBoxRefusal(string startedName, IReadOnlyList<string> arguments, Func<string, bool> script)
+    /// <summary>
+    /// BusyBox runs the applet its first argument names. An applet that is
+    /// an option, as busybox-w32's <c>--busybox</c>, which it skips, or a
+    /// name starting with <c>busybox</c>, which BusyBox sends back to its own
+    /// dispatcher so that <c>busybox busybox sh</c> is <c>sh</c>, is refused,
+    /// since what it runs is then decided by an argument further on. On
+    /// Windows the applet is compared as busybox-w32 reads it: in lower case,
+    /// without its <c>.exe</c>.
+    /// </summary>
+    private static string? BusyBoxRefusal(string startedName, IReadOnlyList<string> arguments, bool windows, Func<string, bool> script)
     {
         if (!IsBusyBox(startedName))
         {
@@ -323,12 +393,17 @@ internal static class InteractiveShell
             return PosixShells.Contains(startedName) && !PosixAllows(arguments, script) ? startedName : null;
         }
 
-        if (arguments.Count == 0)
+        if (arguments.Count == 0 || arguments[0].StartsWith('-'))
         {
             return BusyBox;
         }
 
-        string applet = Path.GetFileName(arguments[0]);
+        string applet = windows ? Name(arguments[0], windows: true) : Path.GetFileName(arguments[0]);
+        if (applet.StartsWith(BusyBox, StringComparison.OrdinalIgnoreCase))
+        {
+            return BusyBox;
+        }
+
         return PosixShells.Contains(applet) && !PosixAllows([.. arguments.Skip(1)], script) ? applet : null;
     }
 

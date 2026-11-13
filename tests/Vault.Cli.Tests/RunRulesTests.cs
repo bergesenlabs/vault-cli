@@ -405,9 +405,12 @@ public sealed class RunRulesTests
     [InlineData("-c exit", false)]
     [InlineData("-File script.ps1", false)]
     [InlineData("-f script.ps1", false)]
-    [InlineData("script.ps1", false)]
-    [InlineData("-NoProfile script.ps1 arg", false)]
     [InlineData("-NoProfile -File s.ps1", false)]
+    [InlineData("-NoProfile -File script.ps1 arg", false)]
+    [InlineData("-c /x", true)]
+    [InlineData("-File /tmp/s.ps1", true)]
+    [InlineData("-ep Bogus -c exit", true)]
+    [InlineData("-ep -nop -c exit", true)]
     [InlineData("-nop -c \"x\"", false)]
     [InlineData("-NoLogo -NoProfile -NonInteractive -c exit", false)]
     [InlineData("-noni -nol -ex Bypass -File s.ps1", false)]
@@ -448,24 +451,149 @@ public sealed class RunRulesTests
     [InlineData("-OutputFormat Text -c exit", true)]
     [InlineData("-WindowStyle Hidden script.ps1", true)]
     [InlineData("-Version 5.1 -c exit", true)]
+
+    // Allowed by the allowlist of round 8, refused since round 9: no bare script.
+    [InlineData("script.ps1", true)]
+    [InlineData("-NoProfile script.ps1 arg", true)]
     public void TheShellRuleForPowerShell(string arguments, bool refused)
     {
         foreach (string name in new[] { "pwsh", "powershell" })
         {
-            Assert.Equal(refused ? name : null, InteractiveShell.Refusal(name, name, Split(arguments), windows: true));
+            foreach (bool windows in new[] { true, false })
+            {
+                Assert.Equal(refused ? name : null, InteractiveShell.Refusal(name, name, Split(arguments), windows));
+            }
         }
     }
 
     /// <summary>
-    /// Off Windows a leading <c>/</c> is a path, not a parameter, so
-    /// <c>pwsh /tmp/script.ps1</c> runs a script; on Windows it is a
-    /// parameter the rule does not know, so nothing is left to run.
+    /// PowerShell reads <c>/</c> as a parameter prefix on every platform, so
+    /// a word starting with it is refused off Windows too, as a bare script
+    /// is everywhere.
     /// </summary>
     [Fact]
-    public void OffWindowsASlashIsAPathForPowerShell()
+    public void ASlashIsAParameterToPowerShellOnEveryPlatform()
     {
-        Assert.Null(InteractiveShell.Refusal("pwsh", "pwsh", ["/tmp/script.ps1"], windows: false));
-        Assert.Equal("pwsh", InteractiveShell.Refusal("pwsh", "pwsh", ["/tmp/script.ps1"], windows: true));
+        foreach (bool windows in new[] { true, false })
+        {
+            Assert.Equal("pwsh", InteractiveShell.Refusal("pwsh", "pwsh", ["/tmp/script.ps1"], windows));
+            Assert.Equal("pwsh", InteractiveShell.Refusal("pwsh", "pwsh", ["/NoExit"], windows));
+            Assert.Equal("pwsh", InteractiveShell.Refusal("pwsh", "pwsh", ["/c", "-"], windows));
+        }
+    }
+
+    /// <summary>
+    /// A command or a script that a shell could read as an option, or as
+    /// nothing, is refused: empty, padded with whitespace (PowerShell trims
+    /// each argument), or starting with a Unicode hyphen, dash, or minus
+    /// sign, which PowerShell reads as <c>-</c>. The arguments are separated
+    /// by <c>|</c>, so an empty one can be written.
+    /// </summary>
+    [Theory]
+    [InlineData("pwsh", " -NoProfile")]
+    [InlineData("pwsh", "\u2013NoProfile")]
+    [InlineData("pwsh", "\u2014nop")]
+    [InlineData("pwsh", "\u2015nop|-c|exit")]
+    [InlineData("pwsh", "\t-NoExit|-c|Write-Output ran")]
+    [InlineData("pwsh", "\u2013c|-")]
+    [InlineData("pwsh", "-nop| -c|exit")]
+    [InlineData("pwsh", "-c| exit")]
+    [InlineData("pwsh", "-c|\u2013")]
+    [InlineData("pwsh", "-File|")]
+    [InlineData("pwsh", "-File| s.ps1")]
+    [InlineData("pwsh", "-ep| Bypass|-c|exit")]
+    [InlineData("powershell", " -NoProfile")]
+    [InlineData("powershell", "\u2013NoProfile")]
+    [InlineData("powershell", "")]
+    [InlineData("powershell", "-nop|")]
+    [InlineData("powershell", "-nop|-c|")]
+    [InlineData("nu", "")]
+    [InlineData("nu", "-c|")]
+    [InlineData("fish", " script.fish")]
+    [InlineData("fish", "-c|\u2010i")]
+    [InlineData("bash", "")]
+    [InlineData("bash", " ")]
+    [InlineData("bash", " script.sh")]
+    [InlineData("bash", "script.sh ")]
+    [InlineData("bash", "\u2013i")]
+    [InlineData("bash", "\u2212i")]
+    [InlineData("bash", "-c|")]
+    [InlineData("bash", "-c| exit")]
+    [InlineData("bash", "-c|\u2014i")]
+    [InlineData("bash", "--| ")]
+    [InlineData("sh", "-e|\u2011x")]
+    public void AWordAShellCouldReadAsAnOptionIsRefused(string name, string arguments)
+    {
+        string[] words = arguments.Split('|');
+        foreach (bool windows in new[] { true, false })
+        {
+            Assert.Equal(name, InteractiveShell.Refusal(name, name, words, windows));
+        }
+    }
+
+    [Theory]
+    [InlineData("x", false, true)]
+    [InlineData("script.sh", false, true)]
+    [InlineData("/tmp/s.sh", false, true)]
+    [InlineData("/tmp/s.ps1", true, false)]
+    [InlineData("", false, false)]
+    [InlineData(" ", false, false)]
+    [InlineData(" x", false, false)]
+    [InlineData("x\n", false, false)]
+    [InlineData("-x", false, false)]
+    [InlineData("+x", false, false)]
+    [InlineData("\u2010x", false, false)]
+    [InlineData("\u2015x", false, false)]
+    [InlineData("\u2212x", false, false)]
+    [InlineData("\u2016x", false, true)]
+    public void TheOperandTest(string word, bool powerShell, bool operand)
+    {
+        Assert.Equal(operand, InteractiveShell.IsOperand(word, powerShell));
+    }
+
+    /// <summary>
+    /// A script is checked with the file system: one the check refuses is
+    /// refused in every family that takes a script, and <c>-c</c> with a
+    /// command is not a script and is not checked.
+    /// </summary>
+    [Fact]
+    public void AScriptTheFileCheckRefusesIsRefused()
+    {
+        static bool NoFile(string script) => false;
+
+        Assert.Equal("bash", InteractiveShell.Refusal("bash", "bash", ["/dev/stdin"], windows: false, NoFile));
+        Assert.Equal("bash", InteractiveShell.Refusal("bash", "bash", ["-e", "--", "/dev/fd/0"], windows: false, NoFile));
+        Assert.Equal("fish", InteractiveShell.Refusal("fish", "fish", ["/dev/stdin"], windows: false, NoFile));
+        Assert.Equal("pwsh", InteractiveShell.Refusal("pwsh", "pwsh", ["-File", "CON"], windows: true, NoFile));
+        Assert.Equal("sh", InteractiveShell.Refusal("busybox", "busybox", ["sh", "/dev/stdin"], windows: false, NoFile));
+        Assert.Null(InteractiveShell.Refusal("bash", "bash", ["-c", "exit 0"], windows: false, NoFile));
+        Assert.Null(InteractiveShell.Refusal("pwsh", "pwsh", ["-c", "exit"], windows: true, NoFile));
+    }
+
+    [Theory]
+    [InlineData("CON", true)]
+    [InlineData("con", true)]
+    [InlineData("NUL", true)]
+    [InlineData("nul.txt", true)]
+    [InlineData("CON:", true)]
+    [InlineData("NUL ", true)]
+    [InlineData("CONIN$", true)]
+    [InlineData("conout$", true)]
+    [InlineData("COM1", true)]
+    [InlineData("LPT9.ps1", true)]
+    [InlineData("COM\u00B9", true)]
+    [InlineData(@"C:\work\NUL", true)]
+    [InlineData("dir/aux.sh", true)]
+    [InlineData(@"\\.\CON", true)]
+    [InlineData(@"\\?\C:\x.ps1", true)]
+    [InlineData("//./pipe/x", true)]
+    [InlineData("console.ps1", false)]
+    [InlineData("nul_check.ps1", false)]
+    [InlineData("COM10", false)]
+    [InlineData(@"C:\work\deploy.ps1", false)]
+    public void WindowsDeviceNames(string path, bool device)
+    {
+        Assert.Equal(device, InteractiveShell.NamesWindowsDevice(path));
     }
 
     [Theory]

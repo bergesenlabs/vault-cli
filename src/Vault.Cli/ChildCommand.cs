@@ -253,7 +253,7 @@ internal static partial class ChildCommand
     private static partial int Access(string path, int mode);
 
     [UnsupportedOSPlatform("windows")]
-    private static string? RealPath(string path)
+    internal static string? RealPath(string path)
     {
         nint resolved = RealPathNative(path, 0);
         if (resolved == 0)

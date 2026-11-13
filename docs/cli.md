@@ -718,18 +718,42 @@ compared without case and without its `.exe`, so Git Bash's `bash.exe` and
 | POSIX shells, BusyBox `sh` and `ash` | optional leading options, each its own argument: a `-` cluster of `e`, `u`, `x`, and `v` only (`-e`, `-eux`), or `-o` or `+o` followed by `errexit`, `nounset`, `pipefail`, `xtrace`, or `verbose`, spelled exactly | `-c` and a command, or a script path, optionally after `--` |
 | `fish`, `nu`, `xonsh`, `elvish` | nothing before | `-c` and a command, or a script path |
 | `cmd` | optional `/d`, `/q`, `/s`, `/a`, `/u`, `/e:on`, `/e:off`, `/v:on`, `/v:off`, `/f:on`, `/f:off`, each its own argument, without case | `/c` or `/r` as its own argument, then the command |
-| `pwsh`, `powershell` | optional `-NoProfile` (`-nop`), `-NonInteractive` (`-noni`), `-NoLogo` (`-nol`), and `-ExecutionPolicy` (`-ep`, `-ex`) with its value, without case | `-Command` (`-c`) or `-File` (`-f`) with a value other than `-`, or a script path |
+| `pwsh`, `powershell` | optional `-NoProfile` (`-nop`), `-NonInteractive` (`-noni`), `-NoLogo` (`-nol`), and `-ExecutionPolicy` (`-ep`, `-ex`) with one of `AllSigned`, `Bypass`, `Default`, `RemoteSigned`, `Restricted`, `Undefined`, `Unrestricted`, without case | `-Command` (`-c`) and a command, or `-File` (`-f`) and a script path; a bare script path is refused |
 
-A command or a script path may not start with `-` or `+`, or for PowerShell
-on Windows with `/`, so that no shell can read it as an option. Arguments
-after it are the child's own. Everything else is refused: no command at all,
-any other option, a long option, an option glued to another or to its value
-(`-ec`, `-oerrexit`, `/q/c`, `-Command:x`), an abbreviation not listed, and
-`-NoExit` or `-Interactive`. So `bash -c 'make test'`, `bash -eu deploy.sh`,
-`bash -o pipefail -c '<command>'`, `cmd /d /c deploy.cmd`, and
-`pwsh -NoProfile -File sync.ps1` run, and `bash`, `bash -i`, `bash -s`,
-`bash -ec '<command>'`, `bash --norc script.sh`, `cmd /k`, and `pwsh -NoExit
--Command x` are refused.
+A command or a script path is refused if it is empty, has whitespace at
+either end, since PowerShell trims each argument, or starts with `-`, `+`, a
+Unicode hyphen or dash (U+2010 to U+2015, which PowerShell reads as `-`), or
+the minus sign U+2212, or, for PowerShell on every platform, with `/`, which
+it reads as a parameter prefix. Those are the spellings the shells here are
+known to read as an option or to skip. So give PowerShell a script as `-File ./sync.ps1` rather
+than by an absolute path starting with `/`. Each parameter and switch above is
+compared exactly, so the same name spelt with another dash, with `/`, or with
+whitespace around it is refused rather than matched.
+
+A script path must also name, from the working directory, a file a shell
+reads as a script and not as a terminal or a stream: an existing, non-empty
+file that is not a directory. On Linux and macOS its links are resolved first,
+and nothing under `/dev`, `/proc`, or `/sys` qualifies, so `bash /dev/stdin`,
+`bash -- /dev/fd/0`, `bash /dev/tty`, and `bash <(cat)` are refused; a FIFO,
+a socket, or a device node elsewhere has no size and is refused by the same
+test, as is an empty script, which would do nothing. On Windows a device name
+such as `CON`, `CONIN$`, or `NUL`, with or without an extension, and a `\\.\`
+or `\\?\` path are refused. A script that does not exist is refused with 113
+as well, not 114, because it is the shell, which does exist, that would be
+started. The check runs with the others before the first value is read.
+
+Arguments after the command or the script are the child's own. Everything
+else is refused: no command at all, any other option, a long option, an option
+glued to another or to its value (`-ec`, `-oerrexit`, `/q/c`, `-Command:x`),
+an abbreviation not listed, and `-NoExit` or `-Interactive`. So
+`bash -c 'make test'`, `bash -eu deploy.sh`, `bash -o pipefail -c '<command>'`,
+`cmd /d /c deploy.cmd`, and `pwsh -NoProfile -File sync.ps1` run, and `bash`,
+`bash -i`, `bash -s`, `bash -ec '<command>'`, `bash --norc script.sh`,
+`bash /dev/stdin`, `cmd /k`, `pwsh sync.ps1`, and `pwsh -NoExit -Command x`
+are refused. What the list guarantees is that every form it lets through is
+one of these spellings, compared exactly, with a command or a script that
+passes the two checks above; that each spelling does what the shell's own
+documentation says is taken from that documentation.
 
 `--allow-interactive-shell` overrides the refusal for one invocation. It has
 no environment variable and no configuration form, so it has to be written
@@ -887,7 +911,7 @@ code; a test holds the two tables to the same codes and meanings.
 | 110 | Server or protocol failure: 5xx, a 1xx or success status the endpoint does not document, or a response the CLI cannot parse | every command |
 | 111 | Request refused: any other 4xx, including an oversized limit | every command, such as the 400 for `--totp` when an entry's stored seed cannot produce a code, an oversized or invalid `--limit`, `vault list` without `--vault`, and a write the server refuses as invalid, such as an unknown template, a generation constraint outside the policy, or a body over its bound |
 | 112 | Incomplete: the server marked a result truncated where a complete one was required | `vault list` and `vault search` with `--complete`, and every command that takes a reference when the search that resolves a name reference was truncated |
-| 113 | Interactive shell refused as the target | `vault run`, before any request, for a shell in a form outside the list under "Interactive shells", unless `--allow-interactive-shell` is given |
+| 113 | Interactive shell refused as the target | `vault run`, before any request, for a shell in a form outside the list under "Interactive shells", or given a script that is not a file it reads as one, unless `--allow-interactive-shell` is given |
 | 114 | Child could not be started: not found or not executable | `vault run`, before any request, for a command not found, not executable, or on Windows a batch file, and for a start the operating system refuses |
 | 115 | Interrupted before any child was started, or as one started, in which case that child was killed and reaped before the CLI exited | every command, on Ctrl+C, `SIGTERM`, Ctrl+Break on Windows, or `SIGQUIT` and `SIGHUP` on Linux and macOS, before anything is written, and `vault run` before its child starts or while it is starting; a write interrupted in flight says it may have been applied |
 | 116 | Delivery to the child failed after it started; the child is terminated | nothing yet: `vault run`'s delivery outside the environment, [vault-cli#3](https://github.com/bergesenlabs/vault-cli/issues/3) |

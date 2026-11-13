@@ -49,7 +49,7 @@ public sealed class RunResolutionTests
             Assert.Equal(
                 "vault: the command is the shell bash in a form vault run does not allow, which could read"
                     + " commands from a terminal or stdin and hold the values for every one; give it -c and a"
-                    + " command, or a script, as docs/cli.md lists under \"Interactive shells\", or pass"
+                    + " command, or a script file, as docs/cli.md lists under \"Interactive shells\", or pass"
                     + " --allow-interactive-shell\n",
                 run.Stderr);
         }
@@ -261,6 +261,110 @@ public sealed class RunResolutionTests
         string path = Path.Combine(directory, name);
         File.WriteAllBytes(path, []);
         return path;
+    }
+
+    /// <summary>
+    /// A shell given a script that leads to stdin or a terminal reads its
+    /// commands from there, so <c>bash /dev/stdin</c> and the like exit 113
+    /// before any request, as does a script that does not exist; a real
+    /// script still runs.
+    /// </summary>
+    [LinuxFact]
+    public async Task AScriptThatIsStdinOrMissingIsRefusedBeforeAnyRequest()
+    {
+        using RunHarness harness = new();
+        StubHandler stub = RunHarness.Serving();
+
+        foreach (string[] command in new[]
+        {
+            new[] { "bash", "/dev/stdin" },
+            ["sh", "/dev/stdin"],
+            ["bash", "-e", "--", "/dev/fd/0"],
+            ["bash", "/proc/self/fd/0"],
+            ["bash", Path.Combine(harness.Folder, "missing.sh")],
+        })
+        {
+            RunOutcome run = await harness.RunAsync(stub, Secret, command);
+            Assert.True(run.ExitCode == 113, $"{string.Join(' ', command)}: exited {run.ExitCode}. {run.Stderr}");
+        }
+
+        Assert.Empty(stub.Requests);
+        string script = Path.Combine(harness.Folder, "script.sh");
+        await File.WriteAllTextAsync(script, "exit 4\n");
+        Assert.Equal(4, (await harness.RunAsync(RunHarness.Serving(), Secret, ["bash", script])).ExitCode);
+        Assert.Equal(4, (await harness.RunAsync(RunHarness.Serving(), Secret, ["bash", "script.sh"], workingDirectory: harness.Folder)).ExitCode);
+    }
+
+    /// <summary>
+    /// The script check on Linux: a regular file with content, by any path
+    /// or link, qualifies; stdin, a descriptor, a terminal, a FIFO, a
+    /// directory, an empty file, a missing one, and a link to any of them do
+    /// not.
+    /// </summary>
+    [LinuxFact]
+    public async Task OnLinuxAScriptIsANonEmptyFileOutsideTheDeviceTrees()
+    {
+        using RunHarness harness = new();
+        string work = harness.Folder;
+        string script = Path.Combine(work, "script.sh");
+        await File.WriteAllTextAsync(script, "exit 0\n");
+        await File.WriteAllTextAsync(Path.Combine(work, "empty.sh"), string.Empty);
+        Directory.CreateDirectory(Path.Combine(work, "dir"));
+        File.CreateSymbolicLink(Path.Combine(work, "link.sh"), script);
+        File.CreateSymbolicLink(Path.Combine(work, "stdin.sh"), "/dev/stdin");
+        using (System.Diagnostics.Process mkfifo = System.Diagnostics.Process.Start("mkfifo", [Path.Combine(work, "fifo")])!)
+        {
+            await mkfifo.WaitForExitAsync();
+            Assert.Equal(0, mkfifo.ExitCode);
+        }
+
+        foreach (string allowed in new[] { script, "script.sh", "./script.sh", "dir/../script.sh", "link.sh" })
+        {
+            Assert.True(InteractiveShell.IsScriptFile(allowed, work), allowed);
+        }
+
+        foreach (string refused in new[]
+        {
+            "/dev/stdin", "/dev/fd/0", "/proc/self/fd/0", "/dev/tty", "/dev/null", "/dev/zero",
+            "fifo", "dir", "empty.sh", "missing.sh", "stdin.sh", "/proc/self/status",
+        })
+        {
+            Assert.False(InteractiveShell.IsScriptFile(refused, work), refused);
+        }
+    }
+
+    /// <summary>
+    /// The script check on Windows: a file with content qualifies; a device
+    /// name in any spelling, a directory, an empty file, and a missing one
+    /// do not, and <c>powershell -File CON</c> exits 113 before any request.
+    /// </summary>
+    [WindowsFact]
+    public async Task OnWindowsAScriptIsANonEmptyFileThatIsNoDevice()
+    {
+        using RunHarness harness = new();
+        string work = harness.Folder;
+        string script = Path.Combine(work, "script.ps1");
+        await File.WriteAllTextAsync(script, "exit 0\n");
+        await File.WriteAllTextAsync(Path.Combine(work, "empty.ps1"), string.Empty);
+        Directory.CreateDirectory(Path.Combine(work, "dir"));
+
+        foreach (string allowed in new[] { script, "script.ps1", @".\script.ps1", @"dir\..\script.ps1" })
+        {
+            Assert.True(InteractiveShell.IsScriptFile(allowed, work), allowed);
+        }
+
+        foreach (string refused in new[]
+        {
+            "CON", "NUL", "nul.ps1", "CONIN$", @"\\.\CON", "COM1", @"dir\NUL", "dir", "empty.ps1", "missing.ps1",
+        })
+        {
+            Assert.False(InteractiveShell.IsScriptFile(refused, work), refused);
+        }
+
+        StubHandler stub = RunHarness.Serving();
+        RunOutcome run = await harness.RunAsync(stub, Secret, ["powershell", "-NoProfile", "-File", "CON"]);
+        Assert.Equal(113, run.ExitCode);
+        Assert.Empty(stub.Requests);
     }
 
     private static void Executable(string path)

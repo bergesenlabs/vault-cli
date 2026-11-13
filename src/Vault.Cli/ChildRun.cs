@@ -80,18 +80,20 @@ internal static class ChildRun
 
         Dictionary<string, string> environment = ChildEnvironment.Inherited(parent, secrets, ChildEnvironment.PlatformNames);
         IReadOnlyList<string> command = arguments.ChildCommand!;
+        string workingDirectory = invocation.WorkingDirectory ?? Environment.CurrentDirectory;
         ResolvedCommand resolved = ChildCommand.Resolve(
             command[0],
             name => parent.GetValueOrDefault(name),
-            invocation.WorkingDirectory ?? Environment.CurrentDirectory);
+            workingDirectory);
         IReadOnlyList<string> childArguments = [.. command.Skip(1)];
-        if (!arguments.AllowInteractiveShell && InteractiveShell.Refusal(resolved, childArguments) is string shell)
+        if (!arguments.AllowInteractiveShell
+            && InteractiveShell.Refusal(resolved, childArguments, workingDirectory) is string shell)
         {
             throw new CliFailure(
                 CliExitCode.InteractiveShellRefused,
                 $"the command is the shell {shell} in a form vault run does not allow, which could read commands"
                     + $" from a terminal or stdin and hold the values for every one; give it -c and a command, or a"
-                    + $" script, as docs/cli.md lists under \"Interactive shells\", or pass"
+                    + $" script file, as docs/cli.md lists under \"Interactive shells\", or pass"
                     + $" {CliArguments.AllowInteractiveShellOption}");
         }
 

@@ -148,10 +148,11 @@ internal static class InteractiveShell
     /// string, and an operand is a script. <c>-o</c> and <c>-O</c> take the
     /// next argument, as do bash's <c>--rcfile</c> and <c>--init-file</c>,
     /// zsh's <c>--emulate</c>, and mksh's <c>-T</c>, which names a terminal to
-    /// be interactive on. An option named in words, as <c>-o name</c> or
-    /// <c>--name</c>, is interactive when the name is one of zsh's and yash's
-    /// for <c>-i</c> or <c>-s</c> (compared as zsh compares them: without case,
-    /// <c>_</c>, or <c>-</c>), and any other long option the rule does not know
+    /// be interactive on. An option named in words, as <c>-o name</c>,
+    /// <c>+o noname</c>, or <c>--name</c>, separate or glued, is interactive
+    /// when the name is one of zsh's and yash's for <c>-i</c> or <c>-s</c>
+    /// (compared as zsh compares them: without case, <c>_</c>, or <c>-</c>),
+    /// and any other long option the rule does not know
     /// is refused, because one of those shells may read it as either.
     /// </summary>
     private static bool IsInteractivePosix(IReadOnlyList<string> arguments, string shell)
@@ -208,7 +209,7 @@ internal static class InteractiveShell
                         // zsh, ksh93, and mksh read the rest of the cluster as
                         // the option's name, so it is read as that and not
                         // as more flags: a "c" in it is not -c.
-                        if (argument[0] == '-' && NamesInteractive(glued))
+                        if (NamesInteractive(glued, argument[0]))
                         {
                             return true;
                         }
@@ -217,7 +218,7 @@ internal static class InteractiveShell
                     }
 
                     int value = index + 1 + values;
-                    if (argument[0] == '-' && flag == 'o' && value < arguments.Count && NamesInteractive(arguments[value]))
+                    if (flag == 'o' && value < arguments.Count && NamesInteractive(arguments[value], argument[0]))
                     {
                         return true;
                     }
@@ -233,14 +234,28 @@ internal static class InteractiveShell
     }
 
     /// <summary>
-    /// Whether an option name, as zsh compares names, turns on reading
-    /// commands interactively or from stdin.
+    /// Whether an option name, given after <c>-o</c> or <c>+o</c> (the
+    /// <paramref name="sign"/>), turns on reading commands interactively or
+    /// from stdin, as zsh and yash compare names. <c>-o</c> sets the option it
+    /// names and <c>+o</c> unsets it, and a <c>no</c> in front of the name
+    /// inverts either, so <c>-o shinstdin</c> and <c>+o noshinstdin</c> both
+    /// set it, and <c>-o noshinstdin</c> and <c>+o shinstdin</c> both unset it.
     /// </summary>
-    private static bool NamesInteractive(string name)
+    private static bool NamesInteractive(string name, char sign)
     {
         string normalized = name.Replace("_", string.Empty, StringComparison.Ordinal)
             .Replace("-", string.Empty, StringComparison.Ordinal)
             .ToLowerInvariant();
+        if (sign == '+')
+        {
+            if (!normalized.StartsWith("no", StringComparison.Ordinal))
+            {
+                return false;
+            }
+
+            normalized = normalized[2..];
+        }
+
         return normalized is "interactive" or "shinstdin" or "stdin";
     }
 

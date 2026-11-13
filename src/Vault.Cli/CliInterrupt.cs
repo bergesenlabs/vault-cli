@@ -11,11 +11,25 @@ namespace Vault.Cli;
 /// interrupt no longer changes the outcome.
 /// </summary>
 /// <remarks>
+/// <para>
 /// <c>vault run</c> starts its child through <see cref="StartChild"/>, under
 /// the same lock a signal takes, so every signal lands on exactly one side of
 /// the start: before it, the run is cancelled and no child starts (115);
 /// after it, the signal is the child's to act on, and the CLI waits for the
 /// child and exits with its status.
+/// </para>
+/// <para>
+/// A signal that arrives while the child is being started counts as before
+/// it. The child did not exist when the signal was sent, so neither a
+/// terminal nor the console delivered it there, and forwarding cannot be
+/// relied on to make up for that: the CLI does not forward a terminal's
+/// signals while it is in the terminal's foreground group, and on Windows
+/// never. So every signal is counted before it waits for the lock, the start
+/// compares the count with the signals that have taken the lock, and if one
+/// is waiting the child is killed and reaped and the run exits 115. A signal
+/// is counted when the runtime runs its handler, a moment after the kernel
+/// delivered it, so that moment is the one compared.
+/// </para>
 /// </remarks>
 internal sealed class CliInterrupt : IDisposable
 {
@@ -27,9 +41,21 @@ internal sealed class CliInterrupt : IDisposable
 
     private bool childStarted;
 
+    /// <summary>Every signal raised, counted before it takes the lock.</summary>
+    private int received;
+
+    /// <summary>The signals that have taken the lock; changed only under it.</summary>
+    private int handled;
+
     public CancellationToken Token => source.Token;
 
     public bool IsRaised => source.IsCancellationRequested;
+
+    /// <summary>How many signals have been raised, including any still waiting for the lock.</summary>
+    public int Received => Volatile.Read(ref received);
+
+    /// <summary>Whether a raised signal is still waiting for the lock. Read under it.</summary>
+    private bool Waiting => Volatile.Read(ref received) != handled;
 
     public void Raise()
     {
@@ -42,13 +68,15 @@ internal sealed class CliInterrupt : IDisposable
     /// </summary>
     public void Raise(PosixSignal? signal)
     {
+        Interlocked.Increment(ref received);
         lock (gate)
         {
+            handled++;
             if (child is not null)
             {
-                if (signal is PosixSignal received)
+                if (signal is PosixSignal forwarded)
                 {
-                    child.Forward(received);
+                    child.Forward(forwarded);
                 }
 
                 return;
@@ -61,36 +89,45 @@ internal sealed class CliInterrupt : IDisposable
                 return;
             }
 
-            try
-            {
-                source.Cancel();
-            }
-            catch (ObjectDisposedException)
-            {
-                // A signal that lands while the process is already returning has
-                // nothing left to interrupt.
-            }
+            Cancel();
         }
     }
 
     /// <summary>
     /// Starts the child unless the run has been interrupted, in which case
-    /// nothing starts and the caller reports 115.
+    /// nothing starts and the caller reports 115. A signal that arrives while
+    /// the child is starting interrupts the run too: the child is killed and
+    /// reaped before this returns, and the caller reports 115.
     /// </summary>
     public ChildProcess? StartChild(Func<ChildProcess> start)
     {
         ArgumentNullException.ThrowIfNull(start);
+        ChildProcess started;
         lock (gate)
         {
-            if (IsRaised)
+            if (IsRaised || Waiting)
             {
+                Cancel();
                 return null;
             }
 
-            child = start();
-            childStarted = true;
-            return child;
+            started = start();
+            if (!Waiting)
+            {
+                child = started;
+                childStarted = true;
+                return child;
+            }
+
+            Cancel();
         }
+
+        using (started)
+        {
+            started.TerminateAndWait();
+        }
+
+        return null;
     }
 
     /// <summary>
@@ -108,5 +145,18 @@ internal sealed class CliInterrupt : IDisposable
     public void Dispose()
     {
         source.Dispose();
+    }
+
+    private void Cancel()
+    {
+        try
+        {
+            source.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+            // A signal that lands while the process is already returning has
+            // nothing left to interrupt.
+        }
     }
 }

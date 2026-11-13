@@ -562,8 +562,9 @@ vault run --secret PW=3f2a8c1e-5b7d-4e9f-a0c1-2d3e4f5a6b7c/Password -- python sy
 in the reference syntax under "References", then starts the command after `--`
 with each value in its environment under its name, waits for it, and exits
 with its status. Everything after the first `--` is the child's command line,
-passed on exactly as given; the CLI reads it only to find the command and to
-apply the shell rule below. Nothing else changes:
+passed on as given, with the one limit on Linux and macOS under "Finding the
+command"; the CLI reads it only to find the command and to apply the shell
+rule below. Nothing else changes:
 the CLI's own environment and the calling shell's are never touched, and no
 value is written to a file, put on the child's command line, or printed.
 
@@ -609,7 +610,12 @@ found only at the start, after the values have been read: a file the kernel
 will not run as it stands, such as a script without a `#!` line, which a shell
 would hand to `sh` and `vault run` reports as 114.
 
-Arguments reach the child exactly. On Windows each is quoted by the C
+Arguments reach the child exactly, with one limit on Linux and macOS: the
+.NET runtime the CLI is built on reads its arguments and its environment as
+UTF-8, so bytes that are not valid UTF-8, such as `$'\xff'`, reach the child
+with each invalid sequence replaced by U+FFFD, in an argument and in an
+inherited variable alike. Valid UTF-8 passes through unchanged. On Windows
+each argument is quoted by the C
 runtime's rules, which Python's `sys.argv` and `CommandLineToArgvW` follow, so
 the child reads back what was given, spaces, quotes, and backslashes included.
 Two shells change arguments before `vault` receives them, as they do for any
@@ -647,7 +653,10 @@ beside each command it applies to.
 
 The CLI handles four signals: `SIGINT` (Ctrl+C), `SIGTERM`, `SIGQUIT`
 (Ctrl+Break on Windows), and on Linux and macOS `SIGHUP`. Before the child
-starts, each stops the run with 115 and no child. Once it has started, the
+starts, each stops the run with 115 and no child. One that arrives while the
+child is being started counts as before it, since the child did not exist to
+receive it: the CLI kills the child, waits until it has been reaped, and exits
+115, on every platform. Once it has started, the
 CLI waits for the child and does not exit before it. On Linux and macOS
 `SIGTERM` is forwarded to the child, and so are `SIGINT`, `SIGQUIT`, and
 `SIGHUP`, except when the CLI is in the foreground process group of its
@@ -667,7 +676,13 @@ the same event on its own.
 A signal sent to the CLI's whole process group, as systemd does by default
 and as GNU `timeout` does unless given `--foreground`, reaches the child
 directly and again through the CLI, because the child shares the group. Send
-it to the CLI alone where the child must see it once. Any other signal that
+it to the CLI alone where the child must see it once. That holds for
+`SIGTERM`, and for any of the four when the CLI has no controlling terminal
+or is not in its foreground group. While the CLI is in its terminal's
+foreground group, `SIGINT`, `SIGQUIT`, and `SIGHUP` are not forwarded, so one
+sent to the whole group reaches the child once, and one sent to the CLI alone,
+such as `kill -INT <pid of vault>`, does not reach the child at all; send it to
+the group, or to the child. Any other signal that
 ends a process, such as `SIGUSR1` or `SIGKILL`, and the Windows
 `TerminateProcess`, ends the CLI at once and leaves the child running.
 

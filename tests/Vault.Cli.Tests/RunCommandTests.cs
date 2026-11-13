@@ -511,6 +511,35 @@ public sealed class RunCommandTests
     }
 
     /// <summary>
+    /// A signal that arrives while the child is being started, raised on
+    /// another thread from inside the start, is the run's and not the
+    /// child's: the child did not exist when the signal was sent, so the CLI
+    /// kills it, waits until it has been reaped, and exits 115. Forwarding
+    /// is not relied on, because on Windows, and on Linux in a terminal's
+    /// foreground group, nothing is forwarded.
+    /// </summary>
+    [Fact]
+    public async Task ASignalDuringTheStartKillsAndReapsTheChildAndExits115()
+    {
+        using RunHarness harness = new();
+        using CliInterrupt interrupt = new();
+        InterruptingLauncher launcher = new(interrupt);
+
+        RunOutcome run = await harness.RunAsync(
+            RunHarness.Serving(),
+            Secret,
+            RunHarness.Child(),
+            Variables((TestChild.WaitVariable, "1")),
+            interrupt: interrupt,
+            launcher: launcher);
+        launcher.Signaller!.Join();
+
+        Assert.True(launcher.Counted, "The signal was never raised during the start.");
+        Assert.Equal(115, run.ExitCode);
+        Assert.Throws<ArgumentException>(() => Process.GetProcessById(launcher.ProcessId));
+    }
+
+    /// <summary>
     /// A failure after the child started kills it and waits for it before
     /// the CLI exits 117: by the time the run returns, the process is gone.
     /// </summary>
@@ -661,6 +690,34 @@ public sealed class RunCommandTests
         internal void MarkTerminated()
         {
             Terminated = true;
+        }
+    }
+
+    /// <summary>
+    /// The real launcher, raising a signal on another thread once the child
+    /// exists and before the start returns, and returning only once that
+    /// signal has been counted, so it is waiting on the start.
+    /// </summary>
+    private sealed class InterruptingLauncher(CliInterrupt interrupt) : ChildLauncher
+    {
+        public int ProcessId { get; private set; }
+
+        public Thread? Signaller { get; private set; }
+
+        public bool Counted { get; private set; }
+
+        public override ChildProcess Start(
+            string path,
+            IReadOnlyList<string> arguments,
+            IReadOnlyDictionary<string, string> environment)
+        {
+            ChildProcess child = Platform.Start(path, arguments, environment);
+            ProcessId = child.Id;
+            int before = interrupt.Received;
+            Signaller = new Thread(() => interrupt.Raise(PosixSignal.SIGINT));
+            Signaller.Start();
+            Counted = SpinWait.SpinUntil(() => interrupt.Received > before, TimeSpan.FromSeconds(10));
+            return child;
         }
     }
 

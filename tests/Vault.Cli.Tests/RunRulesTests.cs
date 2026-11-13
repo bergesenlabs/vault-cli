@@ -209,6 +209,16 @@ public sealed class RunRulesTests
     [InlineData("zsh", "-o SHIN_STDIN x", true)]
     [InlineData("zsh", "-o Interactive -c true", true)]
     [InlineData("zsh", "+o shinstdin x", false)]
+    [InlineData("zsh", "+o noshinstdin x", true)]
+    [InlineData("zsh", "+o nointeractive -c true", true)]
+    [InlineData("zsh", "+o NO_SHIN_STDIN x", true)]
+    [InlineData("zsh", "+onoshinstdin x", true)]
+    [InlineData("zsh", "+xonoshinstdin x", true)]
+    [InlineData("zsh", "+oNO_INTERACTIVE -c true", true)]
+    [InlineData("yash", "+o nostdin x", true)]
+    [InlineData("zsh", "-o noshinstdin x", false)]
+    [InlineData("zsh", "-onointeractive x", false)]
+    [InlineData("zsh", "+o noerrexit x", false)]
     [InlineData("zsh", "-o errexit x", false)]
     [InlineData("yash", "--stdin x", true)]
     [InlineData("yash", "-o stdin x", true)]
@@ -499,6 +509,37 @@ public sealed class RunRulesTests
         Assert.Equal(2, child.Forwarded.Count);
     }
 
+    /// <summary>
+    /// A signal raised on another thread while the start is under way waits
+    /// for the start, and then counts as before it: the child it made is
+    /// killed and disposed, nothing is forwarded to it, and the run is
+    /// cancelled.
+    /// </summary>
+    [Fact]
+    public void ASignalDuringTheStartKillsTheChild()
+    {
+        using CliInterrupt interrupt = new();
+        RecordingChild child = new();
+        Thread? signaller = null;
+        bool counted = false;
+
+        ChildProcess? started = interrupt.StartChild(() =>
+        {
+            signaller = new Thread(() => interrupt.Raise(PosixSignal.SIGINT));
+            signaller.Start();
+            counted = SpinWait.SpinUntil(() => interrupt.Received == 1, TimeSpan.FromSeconds(10));
+            return child;
+        });
+        signaller!.Join();
+
+        Assert.True(counted, "The signal was never raised.");
+        Assert.Null(started);
+        Assert.True(interrupt.IsRaised);
+        Assert.True(child.Terminated);
+        Assert.True(child.Disposed);
+        Assert.Empty(child.Forwarded);
+    }
+
     private static string[] Split(string arguments)
     {
         return arguments.Split(' ', StringSplitOptions.RemoveEmptyEntries);
@@ -507,6 +548,10 @@ public sealed class RunRulesTests
     private sealed class RecordingChild : ChildProcess
     {
         public List<PosixSignal> Forwarded { get; } = [];
+
+        public bool Terminated { get; private set; }
+
+        public bool Disposed { get; private set; }
 
         public override int Id => 0;
 
@@ -522,10 +567,12 @@ public sealed class RunRulesTests
 
         public override void TerminateAndWait()
         {
+            Terminated = true;
         }
 
         protected override void Dispose(bool disposing)
         {
+            Disposed = true;
         }
     }
 }

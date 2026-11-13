@@ -71,6 +71,13 @@ internal static class VaultCli
     private const string DiagnosticPrefix = "vault: ";
 
     /// <summary>
+    /// <c>vault --version</c>, alone, prints <c>vault MAJOR.MINOR.PATCH</c>
+    /// and exits 0 before anything else is read: no credential, no endpoint,
+    /// and no request. With anything beside it, it is an unknown option (100).
+    /// </summary>
+    private const string VersionOption = "--version";
+
+    /// <summary>
     /// The JSON reader already refuses a body whose text is not valid
     /// Unicode, as 110, so a value that reaches the write always encodes. The
     /// encoder throws rather than substituting all the same, so a value that
@@ -181,6 +188,11 @@ internal static class VaultCli
     /// </summary>
     private static async Task<byte[]> PrepareAsync(CliInvocation invocation, RunState state)
     {
+        if (invocation.Arguments is [VersionOption])
+        {
+            return Encoding.UTF8.GetBytes($"vault {CliTransport.ReleaseVersion}\n");
+        }
+
         CliArguments arguments = CliArguments.Parse(invocation.Arguments);
         state.Write = arguments.Command is CliCommand.Create or CliCommand.Set or CliCommand.Unset or CliCommand.Delete;
         EntryReference? reference = null;

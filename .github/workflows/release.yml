@@ -1,0 +1,275 @@
+name: Release
+
+# Builds `vault` for linux-x64 (native AOT) and win-x64 (self-contained,
+# trimmed, single file, cross-published from Linux), twice each, compares the
+# builds byte for byte, inspects what was built, and attaches the binaries and
+# SHA256SUMS to the tag's GitHub release. ADR 0015 in bergesenlabs/vault,
+# "Packaging and distribution" and its note of 2026-11-13, is the decision;
+# docs/cli.md "Getting it" is how a user downloads and verifies the result.
+#
+# Two triggers and no others: a vMAJOR.MINOR.PATCH tag push, and a manual
+# dispatch on main naming an existing tag, which rebuilds that tag's commit
+# and attaches to its release. Nothing here is reachable from a pull request,
+# and ReleasePipelineTests holds that, along with the permissions each job
+# gets and the runner every job uses. The checks each step makes are in
+# .github/scripts/release.py, where ReleaseScriptTests exercise them, except
+# the built binary's --version stamp and the sha256sum checks of the
+# downloaded artifact, which ReleasePipelineTests pins here.
+#
+# Every job runs on linux-1 as the runner account every private repository in
+# the organization shares, so a job from another repository is not isolated
+# from this one: ADR 0015's note of 2026-11-13, "The release runner", records
+# that exposure. The build closes the routes a step can close (its own HOME,
+# package cache, and NuGet sources; no MSBuild response or targets file from
+# above the checkout; isolated Python; no global git configuration) and the
+# rest is the recorded exposure.
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: The existing vMAJOR.MINOR.PATCH tag to build and release.
+        required: true
+        type: string
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+  DOTNET_NOLOGO: "1"
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+
+jobs:
+  build:
+    name: build twice, compare, inspect
+    # A dispatch builds only from main's copy of this workflow.
+    if: github.event_name == 'push' || github.ref == 'refs/heads/main'
+    runs-on: [self-hosted, bergesen-big, Linux]
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    outputs:
+      commit: ${{ steps.source.outputs.commit }}
+      version: ${{ steps.tag.outputs.version }}
+
+    steps:
+      - name: Check out the tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
+          persist-credentials: false
+
+      - name: Validate the tag
+        id: tag
+        run: python3 -I .github/scripts/release.py tag "$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+
+      # The commit this run builds is the one checked out now. A tag push
+      # also carries the commit it pushed, and the two must agree. From here
+      # on every guard compares against this one value.
+      - name: Resolve the tag's commit and check the source
+        id: source
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PUSHED_COMMIT: ${{ github.event_name == 'push' && github.sha || '' }}
+        run: |
+          set -euo pipefail
+          commit="$(git rev-parse HEAD)"
+          pushed=()
+          if [[ -n "$PUSHED_COMMIT" ]]; then pushed=(--pushed "$PUSHED_COMMIT"); fi
+          python3 -I .github/scripts/release.py source --tag "$RELEASE_TAG" --commit "$commit" --pristine "${pushed[@]}"
+          echo "commit=${commit}" >> "$GITHUB_OUTPUT"
+
+      - name: Check the native AOT toolchain
+        run: python3 -I .github/scripts/release.py toolchain
+
+      - name: Set up .NET SDK
+        uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
+        env:
+          DOTNET_INSTALL_DIR: ${{ runner.temp }}/dotnet
+        with:
+          global-json-file: global.json
+
+      # A home and a package cache of this job's own: the runner account's are
+      # shared with every job it runs, they hold the user NuGet.Config and
+      # MSBuild's user extension imports, and locked restore checks a
+      # package's recorded hash, not the extracted files a build executes.
+      - name: Build twice and verify the builds are identical
+        env:
+          VERSION: ${{ steps.tag.outputs.version }}
+          HOME: ${{ runner.temp }}/build-home
+          XDG_DATA_HOME: ${{ runner.temp }}/build-home/.local/share
+          XDG_CONFIG_HOME: ${{ runner.temp }}/build-home/.config
+          DOTNET_CLI_HOME: ${{ runner.temp }}/build-home
+          NUGET_PACKAGES: ${{ runner.temp }}/nuget-packages
+        run: |
+          set -euo pipefail
+          rm -rf "$HOME" "$NUGET_PACKAGES"
+          mkdir -p "$HOME" "$XDG_DATA_HOME" "$XDG_CONFIG_HOME"
+          bash .github/scripts/build-binaries.sh "$VERSION" "$RUNNER_TEMP/vault-cli-build"
+
+      # Nothing left in the working tree was compiled in, and the tag has not
+      # moved while the builds ran.
+      - name: Check the source again before packaging
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          COMMIT: ${{ steps.source.outputs.commit }}
+        run: python3 -I .github/scripts/release.py source --tag "$RELEASE_TAG" --commit "$COMMIT"
+
+      - name: Inspect the build output
+        run: |
+          set -euo pipefail
+          build="$RUNNER_TEMP/vault-cli-build/first"
+          python3 -I .github/scripts/release.py inspect "$build/linux-x64" --expect vault
+          python3 -I .github/scripts/release.py inspect "$build/win-x64" --expect vault.exe
+
+      - name: Stage the release assets
+        env:
+          VERSION: ${{ steps.tag.outputs.version }}
+          COMMIT: ${{ steps.source.outputs.commit }}
+        run: |
+          set -euo pipefail
+          build="$RUNNER_TEMP/vault-cli-build/first"
+          staged="$RUNNER_TEMP/vault-cli-release"
+          linux="vault-${VERSION}-linux-x64"
+          windows="vault-${VERSION}-win-x64.exe"
+          rm -rf "$staged"
+          mkdir -p "$staged"
+          install -m 0755 "$build/linux-x64/vault" "$staged/$linux"
+          install -m 0644 "$build/win-x64/vault.exe" "$staged/$windows"
+          (cd "$staged" && sha256sum "$linux" "$windows" > SHA256SUMS)
+          python3 -I .github/scripts/release.py inspect "$staged" \
+            --expect "$linux" --expect "$windows" --expect SHA256SUMS
+
+          # The binary names the release it was stamped with.
+          reported="$("$staged/$linux" --version)"
+          if [[ "$reported" != "vault ${VERSION}" ]]; then
+            echo "::error::The linux-x64 binary reports '${reported}', not 'vault ${VERSION}'." >&2
+            exit 1
+          fi
+
+          # The toolchain the binaries were built with, which a rebuild has to
+          # match to get the same bytes, and the glibc floor: the build host's,
+          # and the newest glibc symbol the binary itself requires.
+          os_name="$(. /etc/os-release && echo "$PRETTY_NAME")"
+          host_glibc="$(getconf GNU_LIBC_VERSION)"
+          clang_version="$(clang --version | sed -n 1p)"
+          linker_version="$(ld --version | sed -n 1p)"
+          sdk_version="$(dotnet --version)"
+          required="$(objdump -T "$staged/$linux" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -n 1)"
+          {
+            echo "### vault ${VERSION}"
+            echo
+            echo "Built from \`${COMMIT}\`. Each target was built twice and compared byte for byte."
+            echo
+            echo "| Asset | SHA-256 |"
+            echo "| --- | --- |"
+            while read -r hash name; do echo "| \`${name}\` | \`${hash}\` |"; done < "$staged/SHA256SUMS"
+            echo
+            echo "Toolchain: ${os_name}, ${host_glibc}, ${clang_version}, ${linker_version}, .NET SDK ${sdk_version}."
+            echo "Newest glibc symbol the linux-x64 binary requires: ${required}."
+          } > "$RUNNER_TEMP/vault-cli-release-notes.md"
+          cat "$RUNNER_TEMP/vault-cli-release-notes.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the release assets
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: vault-cli-${{ steps.tag.outputs.version }}-${{ steps.source.outputs.commit }}
+          path: |
+            ${{ runner.temp }}/vault-cli-release/
+            ${{ runner.temp }}/vault-cli-release-notes.md
+          if-no-files-found: error
+          retention-days: 90
+
+  # GitHub stores artifact attestations only for public repositories on this
+  # organization's plan, as Vault's edge-extension-release.yml records; on a
+  # private repository the attestation fails. So this job runs only once the
+  # repository is public, and until then the release's evidence is
+  # SHA256SUMS and a build anyone with read access can reproduce byte for
+  # byte (ADR 0015, note of 2026-11-13, "Release provenance").
+  attest:
+    name: attest the release bytes
+    needs: build
+    if: github.event.repository.visibility == 'public'
+    runs-on: [self-hosted, bergesen-big, Linux]
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+
+    steps:
+      - name: Download the release assets
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: vault-cli-${{ needs.build.outputs.version }}-${{ needs.build.outputs.commit }}
+          path: ${{ runner.temp }}/assets
+
+      - name: Confirm the bytes are the ones the build hashed
+        working-directory: ${{ runner.temp }}/assets/vault-cli-release
+        run: sha256sum --check --strict SHA256SUMS
+
+      - name: Attest the exact release bytes
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: ${{ runner.temp }}/assets/vault-cli-release/vault-*
+
+  release:
+    name: attach to the tag's release
+    needs: [build, attest]
+    if: >-
+      !cancelled() &&
+      needs.build.result == 'success' &&
+      (needs.attest.result == 'success' || needs.attest.result == 'skipped')
+    runs-on: [self-hosted, bergesen-big, Linux]
+    timeout-minutes: 15
+    permissions:
+      contents: write
+
+    steps:
+      - name: Check out the tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
+          persist-credentials: false
+
+      # This job's own checkout resolves the tag again, so a tag moved after
+      # the build fails here instead of attaching bytes built from a commit
+      # the tag no longer names.
+      - name: Confirm the tag still names the built commit
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          COMMIT: ${{ needs.build.outputs.commit }}
+        run: python3 -I .github/scripts/release.py source --tag "$RELEASE_TAG" --commit "$COMMIT" --pristine
+
+      - name: Download the release assets
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: vault-cli-${{ needs.build.outputs.version }}-${{ needs.build.outputs.commit }}
+          path: ${{ runner.temp }}/assets
+
+      - name: Confirm the bytes are the ones the build hashed
+        working-directory: ${{ runner.temp }}/assets/vault-cli-release
+        run: sha256sum --check --strict SHA256SUMS
+
+      - name: Publish the release and read it back
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.build.outputs.version }}
+          COMMIT: ${{ needs.build.outputs.commit }}
+        run: |
+          set -euo pipefail
+          python3 -I .github/scripts/release.py publish \
+            --tag "$RELEASE_TAG" \
+            --commit "$COMMIT" \
+            --directory "$RUNNER_TEMP/assets/vault-cli-release" \
+            --notes "$RUNNER_TEMP/assets/vault-cli-release-notes.md" \
+            --asset "vault-${VERSION}-linux-x64" \
+            --asset "vault-${VERSION}-win-x64.exe" \
+            --asset SHA256SUMS

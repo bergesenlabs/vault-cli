@@ -75,10 +75,42 @@ internal abstract class ChildProcess : IDisposable
 /// A closing console, a log-off, or a shutdown ends the CLI as soon as its
 /// handler returns, and the child receives the same event on its own.
 /// </para>
+/// <para>
+/// <c>SIGPIPE</c>: the .NET runtime ignores it in the CLI, so that a write to
+/// a closed pipe or socket fails instead of ending the process, and an
+/// ignored signal survives <c>exec</c>. Started that way, <c>yes | head -1</c>
+/// would print write errors and a pipeline would not stop when its reader
+/// did. On POSIX the CLI therefore sets an ignored <c>SIGPIPE</c> to its
+/// default action for the moment of the start and ignores it again once the
+/// child has been started, so the child starts with the default, as Python's
+/// <c>subprocess</c> starts a child by default. In that moment the CLI
+/// writes to no pipe, and its sockets never raise the signal.
+/// </para>
 /// </remarks>
 internal sealed partial class ProcessChildLauncher : ChildLauncher
 {
     private const string LibC = "libc";
+
+    /// <summary><c>SIGPIPE</c>, 13 on Linux and macOS alike.</summary>
+    private const int BrokenPipe = 13;
+
+    /// <summary><c>SIG_DFL</c>.</summary>
+    private const nint DefaultAction = 0;
+
+    /// <summary><c>SIG_IGN</c>.</summary>
+    private const nint IgnoreAction = 1;
+
+    /// <summary><c>SIG_ERR</c>.</summary>
+    private const nint SignalError = -1;
+
+    /// <summary>
+    /// Room for a <c>struct sigaction</c>, which is 152 bytes on 64-bit
+    /// glibc and smaller on macOS and musl.
+    /// </summary>
+    private const int SigactionSize = 512;
+
+    /// <summary>One start at a time changes the process-wide disposition.</summary>
+    private static readonly Lock StartGate = new();
 
     public override ChildProcess Start(
         string path,
@@ -104,7 +136,7 @@ internal sealed partial class ProcessChildLauncher : ChildLauncher
 
         try
         {
-            return new ProcessChild(Process.Start(start)
+            return new ProcessChild(StartWithDefaultBrokenPipe(start)
                 ?? throw new CliFailure("the operating system started no process"));
         }
         finally
@@ -113,6 +145,64 @@ internal sealed partial class ProcessChildLauncher : ChildLauncher
             start.Environment.Clear();
         }
     }
+
+    /// <summary>
+    /// Starts the process with <c>SIGPIPE</c> at its default action for the
+    /// child, restoring the CLI's own disposition once it has started. On
+    /// Windows there is no such signal, and the start is plain.
+    /// </summary>
+    private static Process? StartWithDefaultBrokenPipe(ProcessStartInfo start)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return Process.Start(start);
+        }
+
+        lock (StartGate)
+        {
+            // Only an ignored SIGPIPE is changed. A default one is inherited
+            // as it is, and a handler is reset to the default in the child by
+            // the runtime itself; neither is touched, so no handler's flags
+            // are lost by a restore through signal().
+            if (!BrokenPipeIgnored() || Signal(BrokenPipe, DefaultAction) == SignalError)
+            {
+                return Process.Start(start);
+            }
+
+            try
+            {
+                return Process.Start(start);
+            }
+            finally
+            {
+                _ = Signal(BrokenPipe, IgnoreAction);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Whether <c>SIGPIPE</c> is ignored in this process, read with
+    /// <c>sigaction</c>, whose handler is the structure's first member on
+    /// Linux and macOS alike.
+    /// </summary>
+    private static bool BrokenPipeIgnored()
+    {
+        nint action = Marshal.AllocHGlobal(SigactionSize);
+        try
+        {
+            return SignalAction(BrokenPipe, 0, action) == 0 && Marshal.ReadIntPtr(action) == IgnoreAction;
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(action);
+        }
+    }
+
+    [LibraryImport(LibC, EntryPoint = "signal")]
+    private static partial nint Signal(int signal, nint handler);
+
+    [LibraryImport(LibC, EntryPoint = "sigaction")]
+    private static partial int SignalAction(int signal, nint action, nint previous);
 
     [LibraryImport(LibC, EntryPoint = "kill", SetLastError = true)]
     private static partial int Kill(int process, int signal);

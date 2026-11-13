@@ -626,6 +626,37 @@ public sealed class RunCommandTests
         Assert.Equal(["ready", recorded], ChildReport.Read(harness.ReportPath)!.Events);
     }
 
+    /// <summary>
+    /// The runtime ignores <c>SIGPIPE</c> in this test host as it does in the
+    /// CLI. The launcher's child starts with it at its default action, so a
+    /// pipeline stops when its reader does, and the host still ignores it
+    /// once the start has returned.
+    /// </summary>
+    [LinuxFact]
+    public async Task TheChildStartsWithBrokenPipeAtItsDefault()
+    {
+        const ulong BrokenPipe = 0x1000;
+        using RunHarness harness = new();
+        Dictionary<string, string> environment = harness.ParentEnvironment();
+        string[] command = RunHarness.Child();
+        Assert.True((IgnoredSignals() & BrokenPipe) != 0, "The runtime does not ignore SIGPIPE here, so this proves nothing.");
+
+        using ChildProcess child = ChildLauncher.Platform.Start(command[0], command[1..], environment);
+        Assert.Equal(0, await child.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(30)));
+
+        string mask = ChildReport.Read(harness.ReportPath)!.IgnoredSignals!;
+        Assert.True(
+            (ulong.Parse(mask, System.Globalization.NumberStyles.HexNumber, System.Globalization.CultureInfo.InvariantCulture) & BrokenPipe) == 0,
+            "The child started with SIGPIPE ignored: SigIgn " + mask);
+        Assert.True((IgnoredSignals() & BrokenPipe) != 0, "The start left SIGPIPE at its default in the host.");
+    }
+
+    private static ulong IgnoredSignals()
+    {
+        string line = File.ReadLines("/proc/self/status").First(entry => entry.StartsWith("SigIgn:", StringComparison.Ordinal));
+        return ulong.Parse(line["SigIgn:".Length..].Trim(), System.Globalization.NumberStyles.HexNumber, System.Globalization.CultureInfo.InvariantCulture);
+    }
+
     private static Dictionary<string, string> Snapshot()
     {
         return new Dictionary<string, string>(ChildEnvironment.Current(), StringComparer.Ordinal);

@@ -588,7 +588,12 @@ value is written to a file, put on the child's command line, or printed.
   that cannot start costs no disclosure.
 - The child inherits the CLI's stdin, stdout, stderr, and working directory,
   so pipes, redirects, and interactive programs behave as they would without
-  the CLI in front.
+  the CLI in front. On Linux and macOS the child starts with `SIGPIPE` at its
+  default action, as a shell starts a command, even though the .NET runtime
+  ignores it in the CLI itself, so `yes | head -1` stops quietly when `head`
+  is done. That holds even when the CLI was itself started with `SIGPIPE`
+  ignored; Python's `subprocess` resets it for a child the same way by
+  default.
 
 ### Finding the command
 

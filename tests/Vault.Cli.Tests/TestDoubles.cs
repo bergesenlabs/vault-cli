@@ -20,6 +20,21 @@ internal sealed class LinuxFactAttribute : FactAttribute
 }
 
 /// <summary>
+/// A theory that runs only on Linux, for POSIX signals and process
+/// behaviour, reported as skipped elsewhere.
+/// </summary>
+internal sealed class LinuxTheoryAttribute : TheoryAttribute
+{
+    public LinuxTheoryAttribute()
+    {
+        if (!OperatingSystem.IsLinux())
+        {
+            Skip = "POSIX signals are Linux behaviour here; CI runs this on Linux.";
+        }
+    }
+}
+
+/// <summary>
 /// A fact that runs only on Windows, reported as skipped elsewhere, for the
 /// Windows half of a platform rule whose Linux half is a
 /// <see cref="LinuxFactAttribute"/>.

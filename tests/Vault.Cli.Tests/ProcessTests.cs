@@ -238,6 +238,80 @@ public sealed class ProcessTests
         Assert.Contains("interrupted", run.Stderr, StringComparison.Ordinal);
     }
 
+    /// <summary>
+    /// The real process, run as a script runs it: the child writes to the
+    /// CLI's own stdout, which is a pipe here, so the streams are inherited;
+    /// the child sees the value and not the key; and no file under the CLI's
+    /// temporary directory holds the value. Linux only, where the origin can
+    /// be made trusted.
+    /// </summary>
+    [LinuxFact]
+    public async Task ARunInheritsTheStreamsAndLeavesNoFile()
+    {
+        const string value = "process-run-value-41d";
+        await using TrustedOrigin origin = await TrustedOrigin.StartAsync(value);
+
+        ProcessRun run = await ProcessRun.StartAsync(
+            origin.Environment,
+            [
+                "run", "--secret", $"DB_PASSWORD={CliHarness.EntryId:D}/Password", "--",
+                "sh", "-c", "printf '%s %s' \"${#DB_PASSWORD}\" \"${VAULT_AGENT_KEY:-none}\"; exit 3",
+            ]);
+
+        Assert.True(run.ExitCode == 3, run.Stderr);
+        Assert.Equal($"{value.Length} none", Encoding.UTF8.GetString(run.Stdout));
+        Assert.Empty(run.Stderr);
+        Assert.DoesNotContain(run.Arguments, argument => argument.Contains(value, StringComparison.Ordinal));
+        foreach (string file in run.TemporaryFiles)
+        {
+            Assert.DoesNotContain(value, await File.ReadAllTextAsync(file), StringComparison.Ordinal);
+        }
+    }
+
+    /// <summary>
+    /// <c>SIGTERM</c> and <c>SIGINT</c> sent to the CLI while its child runs
+    /// reach the child, which records them, and the CLI exits with the
+    /// child's status only once the child has exited. CI has no controlling
+    /// terminal, so <c>SIGINT</c> is forwarded too.
+    /// </summary>
+    [LinuxTheory]
+    [InlineData("TERM", "SIGTERM")]
+    [InlineData("INT", "SIGINT")]
+    public async Task ASignalToTheCliReachesTheChild(string signal, string recorded)
+    {
+        await using TrustedOrigin origin = await TrustedOrigin.StartAsync("signal-value");
+        using RunHarness files = new();
+        Dictionary<string, string> environment = new(origin.Environment, StringComparer.Ordinal)
+        {
+            [TestChild.ReportVariable] = files.ReportPath,
+            [TestChild.WaitVariable] = "1",
+            [TestChild.ExitVariable] = "7",
+        };
+
+        ProcessRun run = await ProcessRun.StartAsync(
+            environment,
+            ["run", "--secret", $"DB_PASSWORD={CliHarness.EntryId:D}/Password", "--", .. RunHarness.Child()],
+            async process =>
+            {
+                Stopwatch waited = Stopwatch.StartNew();
+                while (ChildReport.Read(files.ReportPath)?.Events.Contains("ready") != true
+                    && waited.Elapsed < TimeSpan.FromSeconds(30))
+                {
+                    await Task.Delay(50);
+                }
+
+                Assert.False(process.HasExited, "The CLI exited before its child.");
+                using Process kill = Process.Start("kill", [$"-{signal}", process.Id.ToString(System.Globalization.CultureInfo.InvariantCulture)])!;
+                await kill.WaitForExitAsync();
+            });
+
+        Assert.True(run.ExitCode == 7, run.Stderr);
+        Assert.Empty(run.Stderr);
+        ChildReport child = ChildReport.Read(files.ReportPath)!;
+        Assert.Contains("signal " + recorded, child.Events);
+        Assert.DoesNotContain("timeout", child.Events);
+    }
+
     private static Dictionary<string, string> Environment(string key, string url)
     {
         return new Dictionary<string, string>(StringComparer.Ordinal)
@@ -351,6 +425,51 @@ public sealed class ProcessTests
             }
 
             return executable;
+        }
+    }
+
+    /// <summary>
+    /// A TLS origin that answers every field read with one value, made
+    /// trusted for the CLI process through <c>SSL_CERT_FILE</c>, with the
+    /// environment that points the CLI at it with a valid key.
+    /// </summary>
+    private sealed class TrustedOrigin : IAsyncDisposable
+    {
+        private readonly X509Certificate2 certificate;
+        private readonly TlsServer server;
+        private readonly TemporaryDirectory anchors;
+
+        private TrustedOrigin(X509Certificate2 certificate, TlsServer server, TemporaryDirectory anchors, Dictionary<string, string> environment)
+        {
+            this.certificate = certificate;
+            this.server = server;
+            this.anchors = anchors;
+            Environment = environment;
+        }
+
+        public Dictionary<string, string> Environment { get; }
+
+        public static async Task<TrustedOrigin> StartAsync(string value)
+        {
+            X509Certificate2 certificate = TestCertificates.CreateServerCertificate();
+            TlsServer server = new(certificate, _ => TlsServer.Json(Json.Field(value)));
+            TemporaryDirectory anchors = new();
+            string pem = Path.Combine(anchors.Path, "anchor.pem");
+            await File.WriteAllTextAsync(pem, TestCertificates.Pem(certificate));
+            return new TrustedOrigin(certificate, server, anchors, new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                [CliEndpoint.Variable] = server.Origin,
+                [CliCredential.KeyVariable] = CliHarness.IssuedKey(),
+                ["SSL_CERT_FILE"] = pem,
+                ["SSL_CERT_DIR"] = anchors.Path,
+            });
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            await server.DisposeAsync();
+            anchors.Dispose();
+            certificate.Dispose();
         }
     }
 

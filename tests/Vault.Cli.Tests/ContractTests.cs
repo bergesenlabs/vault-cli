@@ -50,6 +50,35 @@ public sealed class ContractTests
         Assert.Equal([0, .. Enumerable.Range(100, 26)], documented.Keys.Order());
     }
 
+    /// <summary>
+    /// <c>vault run</c>'s section states the exposure in the words the story
+    /// and ADR 0015 fixed, names what is not mitigated, and keeps the
+    /// vivere-cli section's link, composition, and output-tail warning, so
+    /// none of them can be dropped by an edit that leaves the code alone.
+    /// </summary>
+    [Fact]
+    public void TheRunSectionStatesTheExposureAndTheVivereComposition()
+    {
+        string page = System.Text.RegularExpressions.Regex.Replace(RepositoryFiles.ReadAllText(DocsPath), @"\s+", " ");
+
+        foreach (string required in new[]
+        {
+            "`/proc/<pid>/environ` is readable by the same user and by root;",
+            "CI logs print environments on failure and under `set -x`;",
+            "container inspection shows an image's environment;",
+            "every process the child starts inherits the values.",
+            "Not mitigated: `/proc/<pid>/environ`, root, core dumps of the child, and whatever the child does with a value.",
+            "[vivere-cli](https://github.com/bergesenlabs/vivere-cli)",
+            "`vivere run -- vault run --secret NAME=<reference> -- ./job.sh`",
+            "vivere uploads the job's output tail, so a job that prints a secret sends that secret to the monitor.",
+            "`vivere run -- timeout --signal=TERM 30m vault run --secret NAME=<reference> -- ./job.sh`",
+            "https://github.com/bergesenlabs/vivere-cli/blob/f3327f5f9a10/cli/run.go",
+        })
+        {
+            Assert.Contains(required, page, StringComparison.Ordinal);
+        }
+    }
+
     [Fact]
     public void TheProjectDeclaresAotCompatibilityAndSuppressesNoAnalysis()
     {

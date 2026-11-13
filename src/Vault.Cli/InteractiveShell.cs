@@ -1,0 +1,293 @@
+using System.Collections.Frozen;
+
+namespace Vault.Cli;
+
+/// <summary>
+/// Whether <c>vault run</c>'s target is a shell that would read commands
+/// from a terminal or from stdin, which ADR 0015 refuses (113) because it
+/// would hand the values to every later command and to shell history.
+/// </summary>
+/// <remarks>
+/// <para>
+/// It is decided on the resolved executable, not on the word typed: the file
+/// <c>PATH</c> found, and that file with its links resolved, so neither a
+/// symbolic link with another name nor a path through <c>..</c> gets a shell
+/// past it. Either name being a shell's is enough. On Windows a name is
+/// compared without case and without its <c>.exe</c> or <c>.com</c>.
+/// </para>
+/// <para>
+/// Each family has its own grammar for "run this and exit". A POSIX shell
+/// is interactive with no operand, or with <c>-i</c> or <c>-s</c>; given
+/// <c>-c</c> or a script it is not. <c>cmd</c> is interactive unless
+/// <c>/c</c> or <c>/r</c> comes before any <c>/k</c>. PowerShell is
+/// interactive without <c>-Command</c>, <c>-File</c>,
+/// <c>-EncodedCommand</c>, <c>-CommandWithArgs</c>, or a positional script
+/// or command, with <c>-Command -</c> or <c>-File -</c>, which read stdin,
+/// and with <c>-NoExit</c> or <c>-Interactive</c>. A name BusyBox runs as a
+/// shell, through a link or as <c>busybox sh</c>, takes the POSIX rule, and
+/// <c>busybox</c> alone is refused. Where the grammar is in doubt the rule
+/// refuses, because <c>--allow-interactive-shell</c> is there for a target
+/// that is not what it looks like.
+/// </para>
+/// </remarks>
+internal static class InteractiveShell
+{
+    private const string BusyBox = "busybox";
+
+    private const string Cmd = "cmd";
+
+    private static readonly FrozenSet<string> PosixShells = FrozenSet.Create(
+        StringComparer.Ordinal,
+        "sh", "bash", "rbash", "dash", "zsh", "ksh", "ksh93", "mksh", "lksh", "oksh", "pdksh", "yash", "posh",
+        "ash", "hush", "fish", "csh", "tcsh", "nu", "xonsh", "elvish");
+
+    private static readonly FrozenSet<string> PowerShells = FrozenSet.Create(
+        StringComparer.Ordinal,
+        "pwsh", "pwsh-preview", "powershell");
+
+    /// <summary>
+    /// The shell's name when the command would be an interactive shell, and
+    /// <see langword="null"/> when it may run.
+    /// </summary>
+    public static string? Refusal(ResolvedCommand command, IReadOnlyList<string> arguments)
+    {
+        ArgumentNullException.ThrowIfNull(command);
+        bool windows = OperatingSystem.IsWindows();
+        return Refusal(Name(command.Path, windows), Name(command.Canonical, windows), arguments, windows);
+    }
+
+    /// <summary>
+    /// The rule on the two file names, for each platform's spelling.
+    /// </summary>
+    public static string? Refusal(string startedName, string canonicalName, IReadOnlyList<string> arguments, bool windows)
+    {
+        ArgumentNullException.ThrowIfNull(arguments);
+        if (startedName == BusyBox || canonicalName == BusyBox)
+        {
+            return BusyBoxRefusal(startedName, arguments);
+        }
+
+        foreach (string name in new[] { startedName, canonicalName }.Distinct(StringComparer.Ordinal))
+        {
+            bool interactive = (PosixShells.Contains(name) && IsInteractivePosix(arguments))
+                || (PowerShells.Contains(name) && IsInteractivePowerShell(arguments, windows))
+                || (windows && name == Cmd && IsInteractiveCmd(arguments));
+            if (interactive)
+            {
+                return name;
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// A file name as the rule compares it: as it is on POSIX, and on
+    /// Windows in lower case without an <c>.exe</c> or <c>.com</c>.
+    /// </summary>
+    public static string Name(string path, bool windows)
+    {
+        string name = Path.GetFileName(path);
+        if (!windows)
+        {
+            return name;
+        }
+
+        string extension = Path.GetExtension(name);
+        if (extension.Equals(".exe", StringComparison.OrdinalIgnoreCase)
+            || extension.Equals(".com", StringComparison.OrdinalIgnoreCase))
+        {
+            name = name[..^extension.Length];
+        }
+
+        return name.ToLowerInvariant();
+    }
+
+    private static string? BusyBoxRefusal(string startedName, IReadOnlyList<string> arguments)
+    {
+        if (startedName != BusyBox)
+        {
+            // Started through a link, BusyBox runs the applet the link names.
+            return PosixShells.Contains(startedName) && IsInteractivePosix(arguments) ? startedName : null;
+        }
+
+        if (arguments.Count == 0)
+        {
+            return BusyBox;
+        }
+
+        string applet = Path.GetFileName(arguments[0]);
+        return PosixShells.Contains(applet) && IsInteractivePosix([.. arguments.Skip(1)]) ? applet : null;
+    }
+
+    /// <summary>
+    /// A POSIX shell's options, up to the first operand: <c>-i</c> or
+    /// <c>-s</c> anywhere in a cluster is interactive, <c>-c</c> is a command
+    /// string, and an operand is a script. <c>-o</c> and <c>-O</c> take the
+    /// next argument, as do bash's <c>--rcfile</c> and <c>--init-file</c>.
+    /// </summary>
+    private static bool IsInteractivePosix(IReadOnlyList<string> arguments)
+    {
+        bool command = false;
+        int index = 0;
+        while (index < arguments.Count)
+        {
+            string argument = arguments[index];
+            if (argument is "--" or "-")
+            {
+                index++;
+                break;
+            }
+
+            if (argument.StartsWith("--", StringComparison.Ordinal))
+            {
+                string name = argument.Split('=', 2)[0];
+                switch (name)
+                {
+                    case "--interactive":
+                        return true;
+                    case "--command" or "--commands":
+                        command = true;
+                        index += argument.Contains('=', StringComparison.Ordinal) ? 1 : 2;
+                        continue;
+                    case "--rcfile" or "--init-file":
+                        index += argument.Contains('=', StringComparison.Ordinal) ? 1 : 2;
+                        continue;
+                    default:
+                        index++;
+                        continue;
+                }
+            }
+
+            if (argument.Length < 2 || (argument[0] != '-' && argument[0] != '+'))
+            {
+                break;
+            }
+
+            int values = 0;
+            foreach (char flag in argument.AsSpan(1))
+            {
+                if (argument[0] == '-' && flag is 'i' or 's')
+                {
+                    return true;
+                }
+
+                command |= argument[0] == '-' && flag == 'c';
+                values += flag is 'o' or 'O' ? 1 : 0;
+            }
+
+            index += 1 + values;
+        }
+
+        return !command && index >= arguments.Count;
+    }
+
+    /// <summary>
+    /// <c>cmd</c> runs a command and exits after <c>/c</c> or <c>/r</c>, and
+    /// stays after <c>/k</c>, whichever comes first, switches being allowed
+    /// to run together as in <c>/q/c</c>. Without either it is a prompt.
+    /// </summary>
+    private static bool IsInteractiveCmd(IReadOnlyList<string> arguments)
+    {
+        foreach (string argument in arguments)
+        {
+            for (int slash = argument.IndexOf('/', StringComparison.Ordinal);
+                slash >= 0 && slash + 1 < argument.Length;
+                slash = argument.IndexOf('/', slash + 1))
+            {
+                switch (char.ToLowerInvariant(argument[slash + 1]))
+                {
+                    case 'c' or 'r':
+                        return false;
+                    case 'k':
+                        return true;
+                }
+            }
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// PowerShell's parameters, by the names and the shortest forms
+    /// <c>pwsh</c> and <c>powershell</c> accept, written with <c>-</c> or
+    /// <c>--</c>, or on Windows with <c>/</c>, with a value as the next
+    /// argument or after <c>:</c>.
+    /// </summary>
+    private static bool IsInteractivePowerShell(IReadOnlyList<string> arguments, bool windows)
+    {
+        bool stays = false;
+        for (int index = 0; index < arguments.Count; index++)
+        {
+            string argument = arguments[index];
+            if (argument == "-")
+            {
+                return true;
+            }
+
+            bool parameter = argument.Length > 1
+                && (argument[0] == '-' || (windows && argument[0] == '/'));
+            if (!parameter)
+            {
+                // A positional script for pwsh, a command for powershell.
+                return stays;
+            }
+
+            string name = argument[0] == '/' ? argument[1..] : argument.TrimStart('-');
+            string? inline = null;
+            int colon = name.IndexOf(':', StringComparison.Ordinal);
+            if (colon >= 0)
+            {
+                inline = name[(colon + 1)..];
+                name = name[..colon];
+            }
+
+            name = name.ToLowerInvariant();
+            if (Abbreviates(name, "noexit", 3) || name == "i" || Abbreviates(name, "interactive", 3))
+            {
+                stays = true;
+                continue;
+            }
+
+            bool readsStdin = name == "c" || Abbreviates(name, "command", 3) || Abbreviates(name, "file", 1);
+            bool source = readsStdin
+                || name is "cwa" or "e" or "ec"
+                || Abbreviates(name, "commandwithargs", 8)
+                || Abbreviates(name, "encodedcommand", 8);
+            if (source)
+            {
+                string? value = inline ?? (index + 1 < arguments.Count ? arguments[index + 1] : null);
+                return value is null || (readsStdin && value == "-") || stays;
+            }
+
+            if (TakesValue(name) && inline is null)
+            {
+                index++;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool TakesValue(string name)
+    {
+        return name is "ex" or "ep" or "wd" or "config" or "inp" or "if" or "o" or "of" or "w" or "v" or "ea"
+            || Abbreviates(name, "executionpolicy", 2)
+            || Abbreviates(name, "workingdirectory", 2)
+            || Abbreviates(name, "configurationname", 2)
+            || Abbreviates(name, "configurationfile", 2)
+            || Abbreviates(name, "custompipename", 2)
+            || Abbreviates(name, "inputformat", 2)
+            || Abbreviates(name, "outputformat", 1)
+            || Abbreviates(name, "windowstyle", 1)
+            || Abbreviates(name, "settingsfile", 2)
+            || Abbreviates(name, "version", 1)
+            || Abbreviates(name, "psconsolefile", 2)
+            || Abbreviates(name, "encodedarguments", 3);
+    }
+
+    private static bool Abbreviates(string name, string parameter, int shortest)
+    {
+        return name.Length >= shortest && parameter.StartsWith(name, StringComparison.Ordinal);
+    }
+}

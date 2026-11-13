@@ -14,6 +14,9 @@ namespace Vault.Cli;
 /// what <c>--stdin</c> reads, and is called only for <c>--stdin</c>, so a run
 /// without it never touches stdin, and <see cref="StdinIsTerminal"/> refuses it when a
 /// person would be typing a value into an echoing terminal.
+/// <see cref="ReadEnvironment"/>, <see cref="Launcher"/>, and
+/// <see cref="WorkingDirectory"/> are what <c>vault run</c> builds its child
+/// from, and each defaults to this process's own.
 /// </summary>
 internal sealed record CliInvocation(
     IReadOnlyList<string> Arguments,
@@ -28,7 +31,10 @@ internal sealed record CliInvocation(
     TimeProvider Time,
     bool StdoutIsTerminal = false,
     Func<Stream>? OpenStdin = null,
-    bool StdinIsTerminal = false);
+    bool StdinIsTerminal = false,
+    Func<IReadOnlyDictionary<string, string>>? ReadEnvironment = null,
+    ChildLauncher? Launcher = null,
+    string? WorkingDirectory = null);
 
 /// <summary>
 /// One run: parse, check, send, and either write the value or the listing, or
@@ -38,7 +44,8 @@ internal sealed record CliInvocation(
 /// <para>
 /// The checks run in a fixed order, and each failure stops the run before
 /// any later step: the command line, and the reference or the query (100),
-/// what a write reads from stdin (100), the endpoint (100, then 103 for
+/// for <c>vault run</c> its names (100), its command (114), and the
+/// interactive-shell rule (113), what a write reads from stdin (100), the endpoint (100, then 103 for
 /// <c>http://</c>), the proxy (100), and the credential (101). The token is read only once the endpoint it would go to is known to
 /// be HTTPS and the route to it is settled, and the <c>Authorization</c>
 /// header is built only after all of them pass.
@@ -82,6 +89,13 @@ internal static class VaultCli
         try
         {
             output = await PrepareAsync(invocation, state);
+            if (state.ChildStatus is int status)
+            {
+                // The child's status, folded where it had to be. A signal
+                // after the child started was the child's, not the run's.
+                return status;
+            }
+
             if (invocation.Interrupt.IsRaised)
             {
                 throw RestRequest.Interrupted();
@@ -179,6 +193,8 @@ internal static class VaultCli
             throw new CliFailure(CliExitCode.Usage, problem);
         }
 
+        RunPlan? plan = arguments.Command == CliCommand.Run ? ChildRun.Prepare(invocation, arguments) : null;
+
         if ((arguments.Command == CliCommand.Set && !EntryWrites.IsWellFormed(reference!.Field!))
             || (arguments.Create is CreateOptions create && !EntryWrites.IsWellFormed(create.Title)))
         {
@@ -253,6 +269,7 @@ internal static class VaultCli
                 createFields),
             CliCommand.Set => await EntryWrites.SetAsync(session, reference!, value!, arguments.Sensitive),
             CliCommand.Unset => await EntryWrites.UnsetAsync(session, reference!),
+            CliCommand.Run => await RunChildAsync(session, plan!, invocation, state),
             _ => await EntryWrites.DeleteAsync(session, reference!),
         };
         return StrictUtf8.GetBytes(output);
@@ -277,7 +294,16 @@ internal static class VaultCli
         }
 
         ArgumentNullException.ThrowIfNull(reference);
+        RequireSearchableTitle(reference);
+        return reference;
+    }
 
+    /// <summary>
+    /// A name reference whose title is longer than search accepts cannot be
+    /// resolved, so it is refused before any request (100).
+    /// </summary>
+    internal static void RequireSearchableTitle(EntryReference reference)
+    {
         if (reference.Form == EntryReferenceForm.Name
             && reference.Title!.Trim().Length > NameResolution.MaximumQueryLength)
         {
@@ -286,8 +312,16 @@ internal static class VaultCli
                 $"the title is longer than the {NameResolution.MaximumQueryLength} characters search accepts,"
                     + " so it cannot be resolved by name; use the id form");
         }
+    }
 
-        return reference;
+    private static async Task<string> RunChildAsync(
+        RestSession session,
+        RunPlan plan,
+        CliInvocation invocation,
+        RunState state)
+    {
+        state.ChildStatus = await ChildRun.RunAsync(session, plan, invocation);
+        return string.Empty;
     }
 
     private static async Task<string> GetAsync(RestSession session, CliArguments arguments, EntryReference reference)
@@ -377,6 +411,9 @@ internal static class VaultCli
         public bool Write { get; set; }
 
         public RestSession? Session { get; set; }
+
+        /// <summary>The status <c>vault run</c> exits with, once its child has exited.</summary>
+        public int? ChildStatus { get; set; }
 
         public bool WriteInDoubt => Session?.WriteInDoubt ?? false;
 

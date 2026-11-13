@@ -9,15 +9,15 @@ namespace Vault.Cli.Tests;
 /// </summary>
 public sealed class NameReferenceTests
 {
-    private const string Vault = "11111111-1111-4111-8111-111111111111";
+    internal const string Vault = "11111111-1111-4111-8111-111111111111";
 
     private const string Other = "22222222-2222-4222-8222-222222222222";
 
     private const string Work = "33333333-3333-4333-8333-333333333333";
 
-    private const string Entry1 = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    internal const string Entry1 = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 
-    private const string Entry2 = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    internal const string Entry2 = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
 
     private const string Time = "2026-10-01T09:30:00+00:00";
 
@@ -386,13 +386,13 @@ public sealed class NameReferenceTests
         return CliHarness.RunAsync(CliHarness.Environment(CliHarness.IssuedKey()), stub, "get", "--", reference);
     }
 
-    private static string Hit(string id, string vault, string? collection, string title)
+    internal static string Hit(string id, string vault, string? collection, string title)
     {
         string collectionJson = collection is null ? "null" : $"\"{collection}\"";
         return $$"""{"id":"{{id}}","vaultId":"{{vault}}","collectionId":{{collectionJson}},"template":"WebsiteLogin","title":"{{title}}"}""";
     }
 
-    private static string Hits(bool truncated, params string[] hits)
+    internal static string Hits(bool truncated, params string[] hits)
     {
         return $$"""{"items":[{{string.Join(',', hits)}}],"limit":100,"truncated":{{(truncated ? "true" : "false")}}}""";
     }
@@ -402,7 +402,7 @@ public sealed class NameReferenceTests
     /// and for each entry its redacted read with the stored title, its field
     /// read, and its TOTP code.
     /// </summary>
-    private static StubHandler Server(string hits, params (string Id, string Title)[] entries)
+    internal static StubHandler Server(string hits, params (string Id, string Title)[] entries)
     {
         List<(string, HttpStatusCode, string)> routes =
         [

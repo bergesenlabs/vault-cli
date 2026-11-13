@@ -1,0 +1,255 @@
+using System.Runtime.Versioning;
+
+namespace Vault.Cli.Tests;
+
+/// <summary>
+/// How <c>vault run</c> finds the file it starts, and the interactive-shell
+/// refusal decided on that file rather than on the word typed.
+/// </summary>
+public sealed class RunResolutionTests
+{
+    private static readonly string[] Secret = ["--secret", "DB_PASSWORD=" + RunHarness.Reference()];
+
+    /// <summary>
+    /// <c>bash</c> with nothing to run is refused however it is named: by an
+    /// absolute path, a relative one, a symbolic link called
+    /// <c>notashell</c>, a path through <c>..</c>, and a path through
+    /// <c>..</c> whose directory is itself a link, which only resolving
+    /// against the file system, not cleaning the text, gets right.
+    /// </summary>
+    [LinuxFact]
+    [UnsupportedOSPlatform("windows")]
+    public async Task BashWithNothingToRunIsRefusedHoweverItIsNamed()
+    {
+        using RunHarness harness = new();
+        string bash = ChildCommand.ResolvePosix("bash", System.Environment.GetEnvironmentVariable("PATH"), "/").Canonical;
+        string work = Path.Combine(harness.Folder, "work");
+        string real = Path.Combine(harness.Folder, "real", "sub");
+        Directory.CreateDirectory(work);
+        Directory.CreateDirectory(real);
+        File.CreateSymbolicLink(Path.Combine(work, "notashell"), bash);
+        File.CreateSymbolicLink(Path.Combine(harness.Folder, "real", "notabash"), bash);
+        Directory.CreateSymbolicLink(Path.Combine(work, "link"), real);
+        string relative = Path.GetRelativePath(work, bash);
+        StubHandler stub = RunHarness.Serving();
+
+        foreach (string command in new[]
+        {
+            bash,
+            relative,
+            "./notashell",
+            Path.Combine(work, "notashell"),
+            Path.Combine(work, "..", "work", "notashell"),
+            "link/../notabash",
+        })
+        {
+            RunOutcome run = await harness.RunAsync(stub, Secret, [command], workingDirectory: work);
+
+            Assert.True(run.ExitCode == 113, $"{command}: exited {run.ExitCode}. {run.Stderr}");
+            Assert.Equal(
+                "vault: the command is the shell bash with nothing to run, so it would read commands from a"
+                    + " terminal or stdin and hold the values for every one; give it a script or a command, or pass"
+                    + " --allow-interactive-shell\n",
+                run.Stderr);
+        }
+
+        Assert.Empty(stub.Requests);
+    }
+
+    [LinuxFact]
+    public async Task BashGivenSomethingToRunRuns()
+    {
+        using RunHarness harness = new();
+        string script = Path.Combine(harness.Folder, "script.sh");
+        await File.WriteAllTextAsync(script, "exit 3\n");
+
+        RunOutcome command = await harness.RunAsync(RunHarness.Serving(), Secret, ["bash", "-c", "exit 0"]);
+        RunOutcome file = await harness.RunAsync(RunHarness.Serving(), Secret, ["bash", script]);
+        RunOutcome allowed = await harness.RunAsync(
+            RunHarness.Serving(),
+            ["--allow-interactive-shell", .. Secret],
+            ["bash", "-i", "-c", "exit 7"]);
+        RunOutcome refused = await harness.RunAsync(RunHarness.Serving(), Secret, ["bash", "-i", "-c", "exit 7"]);
+
+        Assert.Equal(0, command.ExitCode);
+        Assert.Equal(3, file.ExitCode);
+        Assert.Equal(7, allowed.ExitCode);
+        Assert.Equal(113, refused.ExitCode);
+    }
+
+    /// <summary>
+    /// The Windows shells: <c>cmd</c> and <c>powershell</c> with nothing to
+    /// run are refused, and each runs given a command.
+    /// </summary>
+    [WindowsFact]
+    public async Task TheWindowsShellsAreRefusedWithNothingToRun()
+    {
+        using RunHarness harness = new();
+        StubHandler stub = RunHarness.Serving();
+
+        RunOutcome cmd = await harness.RunAsync(stub, Secret, ["cmd"]);
+        RunOutcome cmdStays = await harness.RunAsync(stub, Secret, ["cmd.exe", "/k", "echo"]);
+        RunOutcome powershell = await harness.RunAsync(stub, Secret, ["powershell", "-NoProfile"]);
+        Assert.Empty(stub.Requests);
+
+        RunOutcome cmdRuns = await harness.RunAsync(stub, Secret, ["cmd", "/c", "exit 3"]);
+        RunOutcome powershellRuns = await harness.RunAsync(
+            stub,
+            Secret,
+            ["powershell", "-NoProfile", "-Command", "exit $env:DB_PASSWORD.Length"]);
+
+        Assert.Equal(113, cmd.ExitCode);
+        Assert.Contains("the shell cmd with nothing to run", cmd.Stderr, StringComparison.Ordinal);
+        Assert.Equal(113, cmdStays.ExitCode);
+        Assert.Equal(113, powershell.ExitCode);
+        Assert.Contains("the shell powershell with nothing to run", powershell.Stderr, StringComparison.Ordinal);
+        Assert.Equal(3, cmdRuns.ExitCode);
+        Assert.Equal(RunHarness.Value.Length, powershellRuns.ExitCode);
+    }
+
+    /// <summary>
+    /// With the machine's own upper-case <c>PATHEXT</c>, a bare name finds
+    /// its <c>.exe</c>.
+    /// </summary>
+    [WindowsFact]
+    public void TheUpperCasePathextFindsAnExe()
+    {
+        using RunHarness harness = new();
+        string directory = Folder(harness, "bin");
+        Touch(directory, "tool.exe");
+
+        ResolvedCommand resolved = Resolve("tool", directory, Folder(harness, "work"), ".COM;.EXE;.BAT;.CMD");
+
+        Assert.Equal(Path.Combine(directory, "tool.exe"), resolved.Path, ignoreCase: true);
+    }
+
+    [WindowsFact]
+    public async Task ABatchFileIsRefusedOnWindows()
+    {
+        using RunHarness harness = new();
+        string batch = Path.Combine(harness.Folder, "deploy.cmd");
+        await File.WriteAllTextAsync(batch, "@exit 0\r\n");
+        StubHandler stub = RunHarness.Serving();
+
+        RunOutcome run = await harness.RunAsync(stub, Secret, [batch]);
+        RunOutcome onPath = await harness.RunAsync(stub, Secret, ["deploy"], OnPath(harness.Folder));
+
+        Assert.Equal(114, run.ExitCode);
+        Assert.StartsWith("vault: the command is a batch file", run.Stderr, StringComparison.Ordinal);
+        Assert.Equal(114, onPath.ExitCode);
+        Assert.Empty(stub.Requests);
+    }
+
+    /// <summary>
+    /// The Windows search: a bare name tries each <c>PATHEXT</c> extension in
+    /// each <c>PATH</c> directory, skips a file Windows cannot start in favour
+    /// of a later program, and never searches the working directory on its
+    /// own. These touch only the file system, so they run on every platform,
+    /// with lower-case extensions so a case-sensitive file system finds the
+    /// same files.
+    /// </summary>
+    [Fact]
+    public void WindowsFindsAProgramByPathAndPathext()
+    {
+        using RunHarness harness = new();
+        string first = Folder(harness, "first");
+        string second = Folder(harness, "second");
+        string work = Folder(harness, "work");
+        Touch(first, "tool");
+        Touch(first, "tool.py");
+        Touch(second, "tool.exe");
+        Touch(second, "tool.com");
+        Touch(work, "planted.exe");
+        Touch(second, "deploy.cmd");
+        Touch(first, "only.py");
+        string path = $"{first};\"{second}\";;";
+
+        Assert.Equal(Path.Combine(second, "tool.com"), Resolve("tool", path, work).Path);
+        Assert.Equal(Path.Combine(second, "tool.exe"), Resolve("tool", path, work, ".exe;.com").Path);
+        Assert.Equal(Path.Combine(second, "tool.exe"), Resolve("tool.exe", path, work).Path);
+        Assert.Equal(Path.Combine(second, "tool.exe"), Resolve(Path.Combine(second, "tool"), null, work, ".exe").Path);
+        Assert.Equal(Path.Combine(work, "planted.exe"), Resolve(Path.Combine(work, "planted"), path, work).Path);
+
+        Assert.Equal("the command was not found on PATH", Refused("planted", path, work));
+        Assert.Equal("the command was not found on PATH", Refused("tool", null, work));
+        Assert.Equal("the command was not found", Refused(Path.Combine(work, "absent"), path, work));
+        Assert.Equal(
+            "the command is not a program Windows can start: only an .exe or a .com file is started",
+            Refused("only.py", path, work));
+        Assert.Equal(
+            "the command is not a program Windows can start: only an .exe or a .com file is started",
+            Refused(Path.Combine(first, "tool"), path, work, ".txt"));
+        Assert.StartsWith("the command is a batch file", Refused("deploy", path, work), StringComparison.Ordinal);
+        Assert.StartsWith("the command is a batch file", Refused("deploy.cmd", path, work), StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// The POSIX search: an empty <c>PATH</c> entry is the working directory,
+    /// a file without execute permission and a directory are passed over for
+    /// a later program, and a missing <c>PATH</c> falls back to the system's.
+    /// </summary>
+    [LinuxFact]
+    [UnsupportedOSPlatform("windows")]
+    public void PosixFindsAnExecutableByPath()
+    {
+        using RunHarness harness = new();
+        string first = Folder(harness, "first");
+        string second = Folder(harness, "second");
+        string work = Folder(harness, "work");
+        Touch(first, "tool");
+        Directory.CreateDirectory(Path.Combine(first, "dir-tool"));
+        Executable(Touch(second, "tool"));
+        Executable(Touch(second, "dir-tool"));
+        Executable(Touch(work, "here"));
+
+        Assert.Equal(Path.Combine(second, "tool"), ChildCommand.ResolvePosix("tool", $"{first}:{second}", work).Path);
+        Assert.Equal(Path.Combine(second, "dir-tool"), ChildCommand.ResolvePosix("dir-tool", $"{first}:{second}", work).Path);
+        Assert.Equal(Path.Combine(work, "here"), ChildCommand.ResolvePosix("here", $"{first}::{second}", work).Path);
+        Assert.True(File.Exists(ChildCommand.ResolvePosix("sh", null, work).Path), "No sh on the default PATH.");
+
+        CliFailure notExecutable = Assert.Throws<CliFailure>(() => ChildCommand.ResolvePosix("tool", first, work));
+        CliFailure directory = Assert.Throws<CliFailure>(() => ChildCommand.ResolvePosix(first, null, work));
+        CliFailure missing = Assert.Throws<CliFailure>(() => ChildCommand.ResolvePosix("here", first, work));
+        Assert.Equal("the command is not an executable file", notExecutable.Message);
+        Assert.Equal("the command is not an executable file", directory.Message);
+        Assert.Equal("the command was not found on PATH", missing.Message);
+        Assert.All([notExecutable, directory, missing], failure => Assert.Equal(CliExitCode.ChildNotStarted, failure.Code));
+    }
+
+    private static ResolvedCommand Resolve(string command, string? path, string work, string pathExt = ".com;.exe;.bat;.cmd")
+    {
+        return ChildCommand.ResolveWindows(command, path, pathExt, work);
+    }
+
+    private static string Refused(string command, string? path, string work, string pathExt = ".com;.exe;.bat;.cmd")
+    {
+        CliFailure failure = Assert.Throws<CliFailure>(() => Resolve(command, path, work, pathExt));
+        Assert.Equal(CliExitCode.ChildNotStarted, failure.Code);
+        return failure.Message;
+    }
+
+    private static string Folder(RunHarness harness, string name)
+    {
+        return Directory.CreateDirectory(Path.Combine(harness.Folder, name)).FullName;
+    }
+
+    private static string Touch(string directory, string name)
+    {
+        string path = Path.Combine(directory, name);
+        File.WriteAllBytes(path, []);
+        return path;
+    }
+
+    private static void Executable(string path)
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
+    }
+
+    private static Dictionary<string, string?> OnPath(string directory)
+    {
+        return new Dictionary<string, string?>(StringComparer.Ordinal) { ["PATH"] = directory };
+    }
+}

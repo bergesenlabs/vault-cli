@@ -28,6 +28,9 @@ internal enum CliCommand
 
     /// <summary><c>vault delete</c>: park an entry for the owner to decide on.</summary>
     Delete,
+
+    /// <summary><c>vault run</c>: a child process with resolved values in its environment.</summary>
+    Run,
 }
 
 /// <summary>Which form a listing is written in.</summary>
@@ -52,12 +55,15 @@ internal enum CliOutputMode
 /// <c>vault get &lt;reference&gt;</c>, <c>vault vaults</c>, <c>vault list</c>,
 /// <c>vault search &lt;query&gt;</c>, <c>vault create</c>,
 /// <c>vault set &lt;reference&gt;</c>, <c>vault unset &lt;reference&gt;</c>,
-/// and <c>vault delete &lt;reference&gt;</c>, each with the options its usage
+/// <c>vault delete &lt;reference&gt;</c>, and
+/// <c>vault run --secret NAME=&lt;reference&gt;... -- &lt;command&gt;</c>, each with the options its usage
 /// line names. No option takes a field's value: a value comes on stdin or from
 /// the server's generator (ADR 0015, note of 2026-11-13, "Writes"). Options may come before or after the command, an option that takes
 /// a value takes it as the next argument or after <c>=</c>, and <c>--</c> ends
 /// the options so a reference or a query that starts with <c>-</c> can still
-/// be given.
+/// be given. For <c>vault run</c> the first <c>--</c> after the command ends
+/// the CLI's own arguments instead, and everything after it is the child's
+/// command line, passed on unread.
 /// </para>
 /// <para>
 /// An unknown command or option, an option the command does not take, a
@@ -85,7 +91,10 @@ internal sealed record CliArguments(
     CliOutputMode Output,
     CreateOptions? Create = null,
     bool Stdin = false,
-    bool? Sensitive = null)
+    bool? Sensitive = null,
+    IReadOnlyList<RunSecret>? Secrets = null,
+    IReadOnlyList<string>? ChildCommand = null,
+    bool AllowInteractiveShell = false)
 {
     public const string GetCommand = "get";
 
@@ -102,6 +111,8 @@ internal sealed record CliArguments(
     public const string UnsetCommand = "unset";
 
     public const string DeleteCommand = "delete";
+
+    public const string RunCommand = "run";
 
     public const string TotpOption = "--totp";
 
@@ -145,6 +156,10 @@ internal sealed record CliArguments(
 
     public const string PlainOption = "--plain";
 
+    public const string SecretOption = "--secret";
+
+    public const string AllowInteractiveShellOption = "--allow-interactive-shell";
+
     public const string GetUsage =
         "usage: vault get <reference> [--totp] [--newline] [--url <https-url>]"
         + " [--key-file <path> | --key-credential <target>]";
@@ -182,15 +197,20 @@ internal sealed record CliArguments(
         "usage: vault delete <entry-reference> [--url <https-url>]"
         + " [--key-file <path> | --key-credential <target>]";
 
+    public const string RunUsage =
+        "usage: vault run --secret NAME=<reference> [--secret NAME=<reference>]... [--allow-interactive-shell]"
+        + " [--url <https-url>] [--key-file <path> | --key-credential <target>] -- <command> [args...]";
+
     /// <summary>
     /// The usage line for a failure that cannot be pinned to one command: no
     /// command, an unknown one, or a malformed or unknown option.
     /// </summary>
     public const string Usage =
-        "usage: vault <get|vaults|list|search|create|set|unset|delete> ...: vault get <reference>,"
+        "usage: vault <get|vaults|list|search|create|set|unset|delete|run> ...: vault get <reference>,"
         + " vault vaults, vault list --vault <vault>, vault search <query>,"
         + " vault create --template <template> --title <title>, vault set <reference> --stdin,"
-        + " vault unset <reference>, vault delete <entry-reference>";
+        + " vault unset <reference>, vault delete <entry-reference>,"
+        + " vault run --secret NAME=<reference> -- <command> [args...]";
 
     private const string EndOfOptions = "--";
 
@@ -209,11 +229,15 @@ internal sealed record CliArguments(
 
     private static readonly string[] SetOptions = [StdinOption, SensitiveOption, PlainOption];
 
+    private static readonly string[] RunOptions = [SecretOption, AllowInteractiveShellOption];
+
     public static CliArguments Parse(IReadOnlyList<string> arguments)
     {
         ArgumentNullException.ThrowIfNull(arguments);
         List<string> positional = [];
         Dictionary<string, string?> options = new(StringComparer.Ordinal);
+        List<string> secrets = [];
+        List<string>? childCommand = null;
         bool optionsEnded = false;
 
         for (int index = 0; index < arguments.Count; index++)
@@ -227,6 +251,12 @@ internal sealed record CliArguments(
 
             if (argument == EndOfOptions)
             {
+                if (positional is [RunCommand])
+                {
+                    childCommand = [.. arguments.Skip(index + 1)];
+                    break;
+                }
+
                 optionsEnded = true;
                 continue;
             }
@@ -256,6 +286,13 @@ internal sealed record CliArguments(
                     value = Value(arguments, ref index, equals, name);
                     break;
 
+                case SecretOption:
+                    // The one option given once per value, so it is gathered
+                    // rather than refused when repeated.
+                    secrets.Add(Value(arguments, ref index, equals, name));
+                    options.TryAdd(name, null);
+                    continue;
+
                 case TotpOption:
                 case NewlineOption:
                 case CompleteOption:
@@ -266,6 +303,7 @@ internal sealed record CliArguments(
                 case AvoidAmbiguousOption:
                 case SensitiveOption:
                 case PlainOption:
+                case AllowInteractiveShellOption:
                     if (equals >= 0)
                     {
                         throw Failure($"{name} takes no value", Usage);
@@ -300,6 +338,7 @@ internal sealed record CliArguments(
             SetCommand => (CliCommand.Set, SetUsage, SetOptions, "reference"),
             UnsetCommand => (CliCommand.Unset, UnsetUsage, [], "reference"),
             DeleteCommand => (CliCommand.Delete, DeleteUsage, [], "reference"),
+            RunCommand => (CliCommand.Run, RunUsage, RunOptions, null),
             _ => throw Failure("unknown command", Usage),
         };
 
@@ -325,6 +364,11 @@ internal sealed record CliArguments(
         if (command == CliCommand.Set && !options.ContainsKey(StdinOption))
         {
             throw Failure($"vault set needs {StdinOption}, because a value never comes on the command line", usage);
+        }
+
+        if (command == CliCommand.Run)
+        {
+            return ParseRun(positional, options, secrets, childCommand);
         }
 
         int expected = argumentName is null ? 1 : 2;
@@ -364,6 +408,75 @@ internal sealed record CliArguments(
             options.ContainsKey(SensitiveOption) ? true
                 : options.ContainsKey(PlainOption) ? false
                 : null);
+    }
+
+    /// <summary>
+    /// <c>vault run</c>: at least one <c>--secret</c>, each a portable
+    /// environment variable name and a reference, then <c>--</c> and a
+    /// command. Whether two names are the same variable, and whether one is
+    /// already set, depends on the platform and on the environment, so those
+    /// checks are <see cref="ChildEnvironment"/>'s; both still run before any
+    /// request.
+    /// </summary>
+    private static CliArguments ParseRun(
+        List<string> positional,
+        Dictionary<string, string?> options,
+        List<string> secrets,
+        List<string>? childCommand)
+    {
+        if (positional.Count > 1)
+        {
+            throw Failure($"vault run takes no argument before {EndOfOptions}; the command comes after it", RunUsage);
+        }
+
+        if (childCommand is null)
+        {
+            throw Failure($"vault run needs {EndOfOptions} and then the command to run", RunUsage);
+        }
+
+        if (childCommand.Count == 0 || childCommand[0].Length == 0)
+        {
+            throw Failure($"vault run needs a command after {EndOfOptions}", RunUsage);
+        }
+
+        if (secrets.Count == 0)
+        {
+            throw Failure($"vault run needs at least one {SecretOption}", RunUsage);
+        }
+
+        List<RunSecret> parsed = [];
+        for (int index = 0; index < secrets.Count; index++)
+        {
+            string secret = secrets[index];
+            int equals = secret.IndexOf('=', StringComparison.Ordinal);
+            if (equals < 0 || !RunSecret.IsPortableName(secret[..equals]))
+            {
+                throw Failure(
+                    $"{SecretOption} {index + 1} needs NAME=<reference>, with a NAME of ASCII letters, digits, and"
+                        + " underscores that does not start with a digit",
+                    RunUsage);
+            }
+
+            parsed.Add(new RunSecret(index + 1, secret[..equals], secret[(equals + 1)..]));
+        }
+
+        return new CliArguments(
+            CliCommand.Run,
+            null,
+            null,
+            false,
+            false,
+            options.GetValueOrDefault(CliEndpoint.Option),
+            options.GetValueOrDefault(KeyFileOption),
+            options.GetValueOrDefault(KeyCredentialOption),
+            null,
+            null,
+            null,
+            false,
+            CliOutputMode.Automatic,
+            Secrets: parsed,
+            ChildCommand: childCommand,
+            AllowInteractiveShell: options.ContainsKey(AllowInteractiveShellOption));
     }
 
     /// <summary>
@@ -523,3 +636,34 @@ internal sealed record CreateOptions(
     int? WordCount,
     IReadOnlyList<string>? CharacterSets,
     bool AvoidAmbiguous);
+
+/// <summary>
+/// One <c>--secret NAME=&lt;reference&gt;</c> of <c>vault run</c>, with its
+/// 1-based position, which is how a diagnostic names it: never by its name or
+/// its reference, which were typed on the command line.
+/// </summary>
+internal sealed record RunSecret(int Position, string Name, string Reference)
+{
+    /// <summary>
+    /// A portable environment variable name, <c>[A-Za-z_][A-Za-z0-9_]*</c>,
+    /// which every shell can name and every platform can hold.
+    /// </summary>
+    public static bool IsPortableName(string name)
+    {
+        ArgumentNullException.ThrowIfNull(name);
+        if (name.Length == 0 || char.IsAsciiDigit(name[0]))
+        {
+            return false;
+        }
+
+        foreach (char character in name)
+        {
+            if (!char.IsAsciiLetterOrDigit(character) && character != '_')
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+}

@@ -1,0 +1,467 @@
+using System.Runtime.InteropServices;
+
+namespace Vault.Cli.Tests;
+
+/// <summary>
+/// The rules <c>vault run</c> decides without starting anything: its command
+/// line, the order the child's environment is built in, the interactive-shell
+/// rule for each shell family, the exit-status fold, and where a signal goes
+/// before and after the start.
+/// </summary>
+public sealed class RunRulesTests
+{
+    private static readonly RunSecret[] OneSecret = [new(1, "TOKEN", RunHarness.Reference())];
+
+    [Theory]
+    [InlineData("run --secret A=x", "vault run needs -- and then the command to run")]
+    [InlineData("run --secret A=x --", "vault run needs a command after --")]
+    [InlineData("run -- tool", "vault run needs at least one --secret")]
+    [InlineData("run extra --secret A=x -- tool", "vault run takes no argument before --; the command comes after it")]
+    [InlineData("run --secret A -- tool", "--secret 1 needs NAME=<reference>")]
+    [InlineData("run --secret A=x --secret =y -- tool", "--secret 2 needs NAME=<reference>")]
+    [InlineData("run --secret A-B=x -- tool", "--secret 1 needs NAME=<reference>")]
+    [InlineData("run --secret 9A=x -- tool", "--secret 1 needs NAME=<reference>")]
+    [InlineData("run --secret É=x -- tool", "--secret 1 needs NAME=<reference>")]
+    [InlineData("run --allow-interactive-shell=yes --secret A=x -- tool", "--allow-interactive-shell takes no value")]
+    [InlineData("run --secret A=x --totp -- tool", "vault run does not take --totp")]
+    [InlineData("get x/y --secret A=x", "vault get does not take --secret")]
+    [InlineData("get x/y --allow-interactive-shell", "vault get does not take --allow-interactive-shell")]
+    public void AMalformedRunIsAUsageError(string line, string expected)
+    {
+        CliFailure failure = Assert.Throws<CliFailure>(() => CliArguments.Parse(line.Split(' ')));
+
+        Assert.Equal(CliExitCode.Usage, failure.Code);
+        Assert.StartsWith(expected, failure.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void EverythingAfterTheFirstSeparatorIsTheChildsUnread()
+    {
+        CliArguments arguments = CliArguments.Parse(
+        [
+            "--url", "https://vault.test", "run", "--secret", "A=x/y", "--secret=B=p/q/r", "--allow-interactive-shell",
+            "--", "tool", "--secret", "C=z", "--", "--url", "-",
+        ]);
+
+        Assert.Equal(CliCommand.Run, arguments.Command);
+        Assert.Equal("https://vault.test", arguments.Url);
+        Assert.True(arguments.AllowInteractiveShell);
+        Assert.Equal([new RunSecret(1, "A", "x/y"), new RunSecret(2, "B", "p/q/r")], arguments.Secrets!);
+        Assert.Equal(["tool", "--secret", "C=z", "--", "--url", "-"], arguments.ChildCommand!);
+    }
+
+    [Theory]
+    [InlineData("A", true)]
+    [InlineData("_", true)]
+    [InlineData("_9", true)]
+    [InlineData("a_Z9", true)]
+    [InlineData("", false)]
+    [InlineData("9", false)]
+    [InlineData("A-B", false)]
+    [InlineData("A B", false)]
+    [InlineData("A.B", false)]
+    [InlineData("Ä", false)]
+    [InlineData("A\u0660", false)]
+    public void ANameIsPortable(string name, bool portable)
+    {
+        Assert.Equal(portable, RunSecret.IsPortableName(name));
+    }
+
+    /// <summary>
+    /// The fixed order: the credential variables leave first, the collision
+    /// check runs on what is left, and the values go in last.
+    /// </summary>
+    [Fact]
+    public void TheEnvironmentIsBuiltInTheFixedOrder()
+    {
+        Dictionary<string, string> parent = new(StringComparer.Ordinal)
+        {
+            ["PATH"] = "/usr/bin",
+            [CliCredential.KeyVariable] = "parent-key",
+            [CliCredential.KeyFileVariable] = "/run/key",
+            [CliCredential.KeyCredentialVariable] = "target",
+            ["vault_agent_key"] = "another variable on POSIX",
+        };
+        RunSecret[] secrets = [new(1, CliCredential.KeyVariable, "a/b"), new(2, "DB", "c/d")];
+
+        Dictionary<string, string> inherited = ChildEnvironment.Inherited(parent, secrets, StringComparer.Ordinal);
+        ChildEnvironment.Place(inherited, secrets, ["child-key", "db-value"]);
+
+        Assert.Equal(
+            new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["PATH"] = "/usr/bin",
+                ["vault_agent_key"] = "another variable on POSIX",
+                [CliCredential.KeyVariable] = "child-key",
+                ["DB"] = "db-value",
+            },
+            inherited);
+        Assert.Equal(5, parent.Count);
+    }
+
+    /// <summary>
+    /// On Windows a name is not case-sensitive, so a credential variable in
+    /// any case is stripped, two names differing in case are one, and a name
+    /// collides with a variable spelled in another case.
+    /// </summary>
+    [Fact]
+    public void OnWindowsNamesCompareWithoutCase()
+    {
+        Dictionary<string, string> parent = new(StringComparer.Ordinal)
+        {
+            ["Path"] = @"C:\Windows",
+            ["vault_agent_key"] = "parent-key",
+            ["Vault_Agent_Key_Credential"] = "target",
+        };
+
+        Dictionary<string, string> inherited = ChildEnvironment.Inherited(parent, OneSecret, StringComparer.OrdinalIgnoreCase);
+        CliFailure duplicate = Assert.Throws<CliFailure>(() => ChildEnvironment.Inherited(
+            parent,
+            [new RunSecret(1, "Token", "a/b"), new RunSecret(2, "TOKEN", "c/d")],
+            StringComparer.OrdinalIgnoreCase));
+        CliFailure collision = Assert.Throws<CliFailure>(() => ChildEnvironment.Inherited(
+            parent,
+            [new RunSecret(1, "PATH", "a/b")],
+            StringComparer.OrdinalIgnoreCase));
+        Dictionary<string, string> posix = ChildEnvironment.Inherited(
+            parent,
+            [new RunSecret(1, "Token", "a/b"), new RunSecret(2, "TOKEN", "c/d"), new RunSecret(3, "PATH", "e/f")],
+            StringComparer.Ordinal);
+
+        Assert.Equal(["Path"], inherited.Keys);
+        Assert.Equal(CliExitCode.Usage, duplicate.Code);
+        Assert.Equal(
+            "--secret 2 names the same variable as --secret 1, and names differing only in case are one variable here",
+            duplicate.Message);
+        Assert.Equal(CliExitCode.Usage, collision.Code);
+        Assert.Equal(
+            "--secret 1 names a variable the environment already has, and vault run never replaces one;"
+                + " unset it first or choose another name",
+            collision.Message);
+        Assert.Equal(["Path", "vault_agent_key", "Vault_Agent_Key_Credential"], posix.Keys);
+    }
+
+    [Fact]
+    public void ADuplicateOnPosixNamesBothPositions()
+    {
+        CliFailure failure = Assert.Throws<CliFailure>(() => ChildEnvironment.Inherited(
+            new Dictionary<string, string>(),
+            [new RunSecret(1, "A", "a/b"), new RunSecret(2, "B", "c/d"), new RunSecret(3, "A", "e/f")],
+            StringComparer.Ordinal));
+
+        Assert.Equal("--secret 3 names the same variable as --secret 1", failure.Message);
+    }
+
+    [Fact]
+    public void PlacingFewerValuesThanNamesIsAnInternalError()
+    {
+        CliFailure failure = Assert.Throws<CliFailure>(() => ChildEnvironment.Place([], OneSecret, []));
+
+        Assert.Equal(CliExitCode.Internal, failure.Code);
+    }
+
+    /// <summary>
+    /// The POSIX family: no operand, <c>-i</c>, and <c>-s</c> are
+    /// interactive; <c>-c</c> and a script are not; option values are skipped
+    /// rather than read as a script.
+    /// </summary>
+    [Theory]
+    [InlineData("bash", "", true)]
+    [InlineData("bash", "-i", true)]
+    [InlineData("bash", "-s", true)]
+    [InlineData("bash", "-s script.sh", true)]
+    [InlineData("bash", "-l", true)]
+    [InlineData("bash", "--login", true)]
+    [InlineData("bash", "--norc --noprofile", true)]
+    [InlineData("bash", "-x", true)]
+    [InlineData("bash", "-xi -c true", true)]
+    [InlineData("bash", "-c -i", true)]
+    [InlineData("bash", "-c true", false)]
+    [InlineData("bash", "-ec true", false)]
+    [InlineData("bash", "script.sh", false)]
+    [InlineData("bash", "-x script.sh", false)]
+    [InlineData("bash", "-o errexit", true)]
+    [InlineData("bash", "-o errexit script.sh", false)]
+    [InlineData("bash", "+o posix", true)]
+    [InlineData("bash", "-O extglob -c true", false)]
+    [InlineData("bash", "--rcfile x", true)]
+    [InlineData("bash", "--rcfile x script.sh", false)]
+    [InlineData("bash", "--rcfile=x", true)]
+    [InlineData("bash", "--init-file x script.sh", false)]
+    [InlineData("bash", "-- script.sh", false)]
+    [InlineData("bash", "--", true)]
+    [InlineData("bash", "- script.sh", false)]
+    [InlineData("bash", "+x script.sh", false)]
+    [InlineData("bash", "+i", true)]
+    [InlineData("sh", "-c 'exit 0' -s", false)]
+    [InlineData("zsh", "", true)]
+    [InlineData("dash", "-i script.sh", true)]
+    [InlineData("fish", "--interactive -c true", true)]
+    [InlineData("fish", "--command true", false)]
+    [InlineData("fish", "--command=true", false)]
+    [InlineData("nu", "--commands ls", false)]
+    [InlineData("csh", "-c true", false)]
+    [InlineData("tcsh", "", true)]
+    [InlineData("pwsh", "", true)]
+    [InlineData("python3", "", false)]
+    [InlineData("notashell", "", false)]
+    public void TheShellRuleOnPosix(string name, string arguments, bool refused)
+    {
+        string? refusal = InteractiveShell.Refusal(name, name, Split(arguments), windows: false);
+
+        Assert.Equal(refused ? name : null, refusal);
+    }
+
+    /// <summary>
+    /// Either name decides: a link named like something else that resolves
+    /// to a shell, and a shell's name that resolves to something else.
+    /// </summary>
+    [Theory]
+    [InlineData("notashell", "bash", "", "bash")]
+    [InlineData("sh", "dash", "", "sh")]
+    [InlineData("sh", "toybox", "", "sh")]
+    [InlineData("python3", "python3.12", "", null)]
+    [InlineData("notashell", "bash", "-c true", null)]
+    [InlineData("busybox", "busybox", "", "busybox")]
+    [InlineData("busybox", "busybox", "sh", "sh")]
+    [InlineData("busybox", "busybox", "/bin/ash -i", "ash")]
+    [InlineData("busybox", "busybox", "sh -c true", null)]
+    [InlineData("busybox", "busybox", "ls", null)]
+    [InlineData("sh", "busybox", "", "sh")]
+    [InlineData("sh", "busybox", "script.sh", null)]
+    [InlineData("ls", "busybox", "", null)]
+    public void EitherNameMakesItAShell(string started, string canonical, string arguments, string? refusal)
+    {
+        Assert.Equal(refusal, InteractiveShell.Refusal(started, canonical, Split(arguments), windows: false));
+    }
+
+    /// <summary>
+    /// <c>cmd</c> exits after <c>/c</c> or <c>/r</c> and stays after
+    /// <c>/k</c>, whichever is first; it is a shell only on Windows.
+    /// </summary>
+    [Theory]
+    [InlineData("", true)]
+    [InlineData("/q", true)]
+    [InlineData("/k dir", true)]
+    [InlineData("/K dir", true)]
+    [InlineData("/c dir", false)]
+    [InlineData("/C dir", false)]
+    [InlineData("/r dir", false)]
+    [InlineData("/q /d /c dir", false)]
+    [InlineData("/q/c dir", false)]
+    [InlineData("/cdir", false)]
+    [InlineData("/k /c dir", true)]
+    [InlineData("/c /k dir", false)]
+    [InlineData("/e:on /v:on /s /c dir", false)]
+    [InlineData("script.cmd", true)]
+    [InlineData("/", true)]
+    public void TheShellRuleForCmd(string arguments, bool refused)
+    {
+        Assert.Equal(refused ? "cmd" : null, InteractiveShell.Refusal("cmd", "cmd", Split(arguments), windows: true));
+        Assert.Null(InteractiveShell.Refusal("cmd", "cmd", Split(arguments), windows: false));
+    }
+
+    /// <summary>
+    /// PowerShell runs and exits with a command, an encoded command, or a
+    /// file, named or positional; it stays with none, with <c>-NoExit</c> or
+    /// <c>-Interactive</c>, and with <c>-Command -</c> or <c>-File -</c>,
+    /// which read stdin.
+    /// </summary>
+    [Theory]
+    [InlineData("", true)]
+    [InlineData("-NoProfile", true)]
+    [InlineData("-NoLogo -NoProfile -NonInteractive", true)]
+    [InlineData("-Command exit", false)]
+    [InlineData("-command exit", false)]
+    [InlineData("-c exit", false)]
+    [InlineData("-com exit", false)]
+    [InlineData("--command exit", false)]
+    [InlineData("/Command exit", false)]
+    [InlineData("-Command:exit", false)]
+    [InlineData("-Command", true)]
+    [InlineData("-Command -", true)]
+    [InlineData("-File -", true)]
+    [InlineData("-", true)]
+    [InlineData("-File script.ps1", false)]
+    [InlineData("-f script.ps1", false)]
+    [InlineData("script.ps1", false)]
+    [InlineData("-NoProfile script.ps1 arg", false)]
+    [InlineData("-EncodedCommand ZQB4AGkAdAA=", false)]
+    [InlineData("-e ZQB4AGkAdAA=", false)]
+    [InlineData("-ec ZQB4AGkAdAA=", false)]
+    [InlineData("-encodedc ZQB4AGkAdAA=", false)]
+    [InlineData("-enc ZQB4AGkAdAA=", true)]
+    [InlineData("-cwa exit", false)]
+    [InlineData("-CommandWithArgs exit", false)]
+    [InlineData("-NoExit -Command exit", true)]
+    [InlineData("-noe -c exit", true)]
+    [InlineData("-Interactive -c exit", true)]
+    [InlineData("-i script.ps1", true)]
+    [InlineData("-ExecutionPolicy Bypass -File script.ps1", false)]
+    [InlineData("-ExecutionPolicy Bypass", true)]
+    [InlineData("-ep Bypass -c exit", false)]
+    [InlineData("-ExecutionPolicy:Bypass -c exit", false)]
+    [InlineData("-WorkingDirectory C:\\x -c exit", false)]
+    [InlineData("-wd script.ps1", true)]
+    [InlineData("-OutputFormat Text -c exit", false)]
+    [InlineData("-WindowStyle Hidden script.ps1", false)]
+    [InlineData("-ConfigurationName x", true)]
+    [InlineData("-Version 5.1 -c exit", false)]
+    [InlineData("-c exit -NoExit", false)]
+    public void TheShellRuleForPowerShell(string arguments, bool refused)
+    {
+        foreach (string name in new[] { "pwsh", "powershell" })
+        {
+            Assert.Equal(refused ? name : null, InteractiveShell.Refusal(name, name, Split(arguments), windows: true));
+        }
+    }
+
+    /// <summary>
+    /// Off Windows a leading <c>/</c> is a path, not a parameter, so
+    /// <c>pwsh /tmp/script.ps1</c> runs a script; on Windows it is a
+    /// parameter the rule does not know, so nothing is left to run.
+    /// </summary>
+    [Fact]
+    public void OffWindowsASlashIsAPathForPowerShell()
+    {
+        Assert.Null(InteractiveShell.Refusal("pwsh", "pwsh", ["/tmp/script.ps1"], windows: false));
+        Assert.Equal("pwsh", InteractiveShell.Refusal("pwsh", "pwsh", ["/tmp/script.ps1"], windows: true));
+    }
+
+    [Theory]
+    [InlineData(@"C:\Windows\System32\cmd.exe", true, "cmd")]
+    [InlineData(@"C:\Program Files\PowerShell\7\PWSH.EXE", true, "pwsh")]
+    [InlineData(@"C:\Program Files\Git\bin\bash.exe", true, "bash")]
+    [InlineData(@"C:\tools\sh.com", true, "sh")]
+    [InlineData(@"C:\tools\bash.bat", true, "bash.bat")]
+    [InlineData("/usr/bin/Bash", false, "Bash")]
+    [InlineData("/usr/bin/bash.exe", false, "bash.exe")]
+    public void ANameIsComparedAsThePlatformSpellsIt(string path, bool windows, string expected)
+    {
+        if (!windows && OperatingSystem.IsWindows())
+        {
+            path = path.Replace('/', '\\');
+        }
+
+        if (windows && !OperatingSystem.IsWindows())
+        {
+            // Windows paths split on '\' only on Windows; the rule on the name
+            // itself is what this case holds.
+            path = path[(path.LastIndexOf('\\') + 1)..];
+        }
+
+        Assert.Equal(expected, InteractiveShell.Name(path, windows));
+    }
+
+    /// <summary>
+    /// The fold, as a pure function, on both platforms' rules: the range
+    /// folds everywhere, and on Windows a status whose low byte is in it.
+    /// </summary>
+    [Theory]
+    [InlineData(0, false, false)]
+    [InlineData(99, false, false)]
+    [InlineData(100, false, true)]
+    [InlineData(116, false, true)]
+    [InlineData(125, false, true)]
+    [InlineData(126, false, false)]
+    [InlineData(137, false, false)]
+    [InlineData(255, false, false)]
+    [InlineData(99, true, false)]
+    [InlineData(100, true, true)]
+    [InlineData(125, true, true)]
+    [InlineData(126, true, false)]
+    [InlineData(356, true, true)]
+    [InlineData(356, false, false)]
+    [InlineData(355, true, false)]
+    [InlineData(unchecked((int)0xC0000374), true, true)]
+    [InlineData(unchecked((int)0xC0000005), true, false)]
+    [InlineData(unchecked((int)0xC0000409), true, false)]
+    [InlineData(-1, true, false)]
+    [InlineData(unchecked((int)0xC0000374), false, false)]
+    public void TheFoldIsAPureFunction(int status, bool windows, bool folds)
+    {
+        Assert.Equal(folds, ChildRun.Folds(status, windows));
+    }
+
+    [Fact]
+    public void TheFoldMessageCarriesTheActualStatus()
+    {
+        Assert.Equal(
+            "the child exited with status 117, which vault run reports as 125 because the CLI reserves 100 to 125",
+            ChildRun.FoldMessage(117, windows: false));
+        Assert.StartsWith(
+            "the child exited with status -1073740940 (0xC0000374), which",
+            ChildRun.FoldMessage(unchecked((int)0xC0000374), windows: true),
+            StringComparison.Ordinal);
+        Assert.StartsWith(
+            "the child exited with status 356 (0x00000164), which",
+            ChildRun.FoldMessage(356, windows: true),
+            StringComparison.Ordinal);
+        Assert.StartsWith(
+            "the child exited with status 116, which",
+            ChildRun.FoldMessage(116, windows: true),
+            StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// A signal before the start cancels the run and nothing starts; after
+    /// the start it is passed to the child and the run is not cancelled;
+    /// after the child exited it is the run's again.
+    /// </summary>
+    [Fact]
+    public void ASignalLandsOnOneSideOfTheStart()
+    {
+        using CliInterrupt before = new();
+        before.Raise(PosixSignal.SIGINT);
+        int started = 0;
+        Assert.Null(before.StartChild(() =>
+        {
+            started++;
+            return new RecordingChild();
+        }));
+        Assert.Equal(0, started);
+
+        using CliInterrupt after = new();
+        RecordingChild child = (RecordingChild)after.StartChild(() => new RecordingChild())!;
+        after.Raise(PosixSignal.SIGTERM);
+        after.Raise(PosixSignal.SIGINT);
+        after.Raise();
+        Assert.False(after.IsRaised);
+        Assert.Equal([PosixSignal.SIGTERM, PosixSignal.SIGINT], child.Forwarded);
+
+        after.ChildExited();
+        after.Raise(PosixSignal.SIGTERM);
+        Assert.True(after.IsRaised);
+        Assert.Equal(2, child.Forwarded.Count);
+    }
+
+    private static string[] Split(string arguments)
+    {
+        return arguments.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+    }
+
+    private sealed class RecordingChild : ChildProcess
+    {
+        public List<PosixSignal> Forwarded { get; } = [];
+
+        public override int Id => 0;
+
+        public override Task<int> WaitForExitAsync()
+        {
+            return Task.FromResult(0);
+        }
+
+        public override void Forward(PosixSignal signal)
+        {
+            Forwarded.Add(signal);
+        }
+
+        public override void TerminateAndWait()
+        {
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+        }
+    }
+}

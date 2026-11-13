@@ -34,6 +34,8 @@ public sealed partial class NoOutboundUrlFetchTests
             "Holds the run's handler and sends each of its requests through RestRequest to the operator-named origin.",
         ["Vault.Cli/VaultCli.cs"] =
             "Names the handler factory every request of the run is sent through.",
+        ["Vault.Cli/ChildLauncher.cs"] =
+            "Starts the one child vault run is given on its command line, after every request; the CLI itself sends nothing through it.",
     };
 
     /// <summary>
@@ -59,8 +61,8 @@ public sealed partial class NoOutboundUrlFetchTests
 
         // Process.Start(string, ...) spawns a child without naming
         // ProcessStartInfo, so a file that ran curl that way would otherwise
-        // pass. `vault run` will spawn children, and lands in this list on
-        // purpose when it does.
+        // pass. `vault run` spawns its child in ChildLauncher, which is in
+        // the list on purpose.
         "Process",
         "AddHttpClient",
     ];

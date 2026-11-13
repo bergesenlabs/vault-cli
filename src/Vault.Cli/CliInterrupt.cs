@@ -1,3 +1,5 @@
+using System.Runtime.InteropServices;
+
 namespace Vault.Cli;
 
 /// <summary>
@@ -8,9 +10,20 @@ namespace Vault.Cli;
 /// exits 115 with nothing on stdout. Once the write has started, an
 /// interrupt no longer changes the outcome.
 /// </summary>
+/// <remarks>
+/// <c>vault run</c> starts its child through <see cref="StartChild"/>, under
+/// the same lock a signal takes, so every signal lands on exactly one side of
+/// the start: before it, the run is cancelled and no child starts (115);
+/// after it, the signal is the child's to act on, and the CLI waits for the
+/// child and exits with its status.
+/// </remarks>
 internal sealed class CliInterrupt : IDisposable
 {
     private readonly CancellationTokenSource source = new();
+
+    private readonly Lock gate = new();
+
+    private ChildProcess? child;
 
     public CancellationToken Token => source.Token;
 
@@ -18,14 +31,67 @@ internal sealed class CliInterrupt : IDisposable
 
     public void Raise()
     {
-        try
+        Raise(null);
+    }
+
+    /// <summary>
+    /// Cancels the run, or, once a child has started, passes the signal to
+    /// it instead.
+    /// </summary>
+    public void Raise(PosixSignal? signal)
+    {
+        lock (gate)
         {
-            source.Cancel();
+            if (child is not null)
+            {
+                if (signal is PosixSignal received)
+                {
+                    child.Forward(received);
+                }
+
+                return;
+            }
+
+            try
+            {
+                source.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+                // A signal that lands while the process is already returning has
+                // nothing left to interrupt.
+            }
         }
-        catch (ObjectDisposedException)
+    }
+
+    /// <summary>
+    /// Starts the child unless the run has been interrupted, in which case
+    /// nothing starts and the caller reports 115.
+    /// </summary>
+    public ChildProcess? StartChild(Func<ChildProcess> start)
+    {
+        ArgumentNullException.ThrowIfNull(start);
+        lock (gate)
         {
-            // A signal that lands while the process is already returning has
-            // nothing left to interrupt.
+            if (IsRaised)
+            {
+                return null;
+            }
+
+            child = start();
+            return child;
+        }
+    }
+
+    /// <summary>
+    /// The child has exited and is about to be disposed, so no later signal
+    /// is passed to it.
+    /// </summary>
+    public void ChildExited()
+    {
+        lock (gate)
+        {
+            child = null;
         }
     }
 

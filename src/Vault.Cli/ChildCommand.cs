@@ -1,0 +1,276 @@
+using System.Runtime.InteropServices;
+using System.Runtime.Versioning;
+
+namespace Vault.Cli;
+
+/// <summary>
+/// The executable <c>vault run</c> starts: <see cref="Path"/> is what is
+/// started, so the child sees the name it was invoked by, and
+/// <see cref="Canonical"/> is that file with every symbolic link and
+/// <c>..</c> resolved, for deciding what it really is.
+/// </summary>
+internal sealed record ResolvedCommand(string Path, string Canonical);
+
+/// <summary>
+/// Resolves the command <c>vault run</c> was given to one file, the way the
+/// caller's shell would, before anything is resolved from Vault, so a command
+/// that cannot start never costs a disclosure (114).
+/// </summary>
+/// <remarks>
+/// <para>
+/// The CLI resolves the command itself and starts the file it found, so the
+/// interactive-shell check and the start agree on one file. On POSIX that is
+/// <c>execvp</c>'s rule: a name with a <c>/</c> is a path, and any other name
+/// is looked up in each <c>PATH</c> entry in turn, an empty entry being the
+/// working directory, skipping files that are not executable.
+/// </para>
+/// <para>
+/// On Windows a name with a directory part is a path, and any other name is
+/// looked up in each <c>PATH</c> entry, trying it as given and then with each
+/// <c>PATHEXT</c> extension, as PowerShell and <c>cmd</c> do. The working
+/// directory is not searched unless <c>PATH</c> names it, as in PowerShell,
+/// so a file planted in the directory a script runs from cannot stand in for
+/// <c>python</c>. Only an <c>.exe</c> or <c>.com</c> file is started. A
+/// <c>.bat</c> or <c>.cmd</c> file is refused, because Windows starts one
+/// through <c>cmd.exe</c>, which reads its arguments by different quoting
+/// rules from the ones every argument is written in, so an argument could be
+/// read as more commands; <c>cmd /c</c> runs one where that is meant.
+/// </para>
+/// </remarks>
+internal static partial class ChildCommand
+{
+    private const string LibC = "libc";
+
+    private const string DefaultPosixPath = "/usr/local/bin:/usr/bin:/bin";
+
+    private const string DefaultPathExt = ".COM;.EXE;.BAT;.CMD";
+
+    private static readonly string[] WindowsExecutables = [".exe", ".com"];
+
+    private static readonly string[] WindowsBatchFiles = [".bat", ".cmd"];
+
+    public static ResolvedCommand Resolve(
+        string command,
+        Func<string, string?> environment,
+        string workingDirectory)
+    {
+        ArgumentNullException.ThrowIfNull(environment);
+        if (OperatingSystem.IsWindows())
+        {
+            return ResolveWindows(command, environment("PATH"), environment("PATHEXT"), workingDirectory);
+        }
+
+        return ResolvePosix(command, environment("PATH"), workingDirectory);
+    }
+
+    [UnsupportedOSPlatform("windows")]
+    public static ResolvedCommand ResolvePosix(string command, string? path, string workingDirectory)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(command);
+        if (command.Contains('/', StringComparison.Ordinal))
+        {
+            string candidate = System.IO.Path.IsPathRooted(command)
+                ? command
+                : System.IO.Path.Join(workingDirectory, command);
+            return PosixCandidate(candidate) switch
+            {
+                (Candidate.Executable, string canonical) => new ResolvedCommand(candidate, canonical),
+                (Candidate.NotExecutable, _) => throw NotExecutable(),
+                _ => throw new CliFailure(CliExitCode.ChildNotStarted, "the command was not found"),
+            };
+        }
+
+        bool sawNotExecutable = false;
+        foreach (string entry in (path ?? DefaultPosixPath).Split(':'))
+        {
+            string directory = entry.Length == 0 ? workingDirectory : System.IO.Path.GetFullPath(entry, workingDirectory);
+            string candidate = System.IO.Path.Join(directory, command);
+            switch (PosixCandidate(candidate))
+            {
+                case (Candidate.Executable, string canonical):
+                    return new ResolvedCommand(candidate, canonical);
+                case (Candidate.NotExecutable, _):
+                    sawNotExecutable = true;
+                    break;
+            }
+        }
+
+        throw sawNotExecutable
+            ? NotExecutable()
+            : new CliFailure(CliExitCode.ChildNotStarted, "the command was not found on PATH");
+    }
+
+    public static ResolvedCommand ResolveWindows(
+        string command,
+        string? path,
+        string? pathExt,
+        string workingDirectory)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(command);
+        string[] extensions = [.. (pathExt ?? DefaultPathExt)
+            .Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Where(extension => extension.Length > 1 && extension[0] == '.')];
+        bool hasDirectory = command.IndexOfAny(['\\', '/', ':']) >= 0;
+        IEnumerable<string> bases = hasDirectory
+            ? [System.IO.Path.GetFullPath(command, workingDirectory)]
+            : WindowsPathEntries(path, workingDirectory).Select(directory => System.IO.Path.Join(directory, command));
+
+        string? notExecutable = null;
+        foreach (string basePath in bases)
+        {
+            if (WindowsMatch(basePath, extensions) is string match)
+            {
+                string extension = System.IO.Path.GetExtension(match);
+                if (WindowsExecutables.Contains(extension, StringComparer.OrdinalIgnoreCase))
+                {
+                    return new ResolvedCommand(match, LinkTarget(match));
+                }
+
+                if (WindowsBatchFiles.Contains(extension, StringComparer.OrdinalIgnoreCase))
+                {
+                    throw new CliFailure(
+                        CliExitCode.ChildNotStarted,
+                        "the command is a batch file, which Windows starts through cmd.exe with quoting rules of its"
+                            + " own, so an argument could be read as another command; start it with cmd /c where"
+                            + " that is meant");
+                }
+            }
+
+            if (notExecutable is null && File.Exists(basePath))
+            {
+                notExecutable = basePath;
+            }
+        }
+
+        if (notExecutable is not null)
+        {
+            throw new CliFailure(
+                CliExitCode.ChildNotStarted,
+                "the command is not a program Windows can start: only an .exe or a .com file is started");
+        }
+
+        throw new CliFailure(
+            CliExitCode.ChildNotStarted,
+            hasDirectory ? "the command was not found" : "the command was not found on PATH");
+    }
+
+    /// <summary>
+    /// The first file a base path names as Windows shells look for it: as
+    /// given when its extension is one of <c>PATHEXT</c>, and then with each
+    /// <c>PATHEXT</c> extension in order. A file with any other extension is
+    /// not a match, so the search goes on to the next directory.
+    /// </summary>
+    private static string? WindowsMatch(string basePath, string[] extensions)
+    {
+        string given = System.IO.Path.GetExtension(basePath);
+        if (given.Length > 0
+            && extensions.Contains(given, StringComparer.OrdinalIgnoreCase)
+            && File.Exists(basePath))
+        {
+            return basePath;
+        }
+
+        foreach (string extension in extensions)
+        {
+            if (File.Exists(basePath + extension))
+            {
+                return basePath + extension;
+            }
+        }
+
+        return null;
+    }
+
+    private static IEnumerable<string> WindowsPathEntries(string? path, string workingDirectory)
+    {
+        foreach (string entry in (path ?? string.Empty).Split(';'))
+        {
+            string directory = entry.Trim().Trim('"');
+            if (directory.Length > 0)
+            {
+                yield return System.IO.Path.GetFullPath(directory, workingDirectory);
+            }
+        }
+    }
+
+    /// <summary>
+    /// The file a path names once every link is followed. A reparse point
+    /// .NET cannot follow, such as an app execution alias, is its own target.
+    /// </summary>
+    private static string LinkTarget(string path)
+    {
+        try
+        {
+            return File.ResolveLinkTarget(path, returnFinalTarget: true)?.FullName ?? path;
+        }
+        catch (IOException)
+        {
+            return path;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return path;
+        }
+    }
+
+    private static CliFailure NotExecutable()
+    {
+        return new CliFailure(CliExitCode.ChildNotStarted, "the command is not an executable file");
+    }
+
+    /// <summary>
+    /// What a POSIX path names, decided on the file the kernel would reach:
+    /// <c>realpath</c> resolves every link and every <c>..</c> against the
+    /// directories as they are, which a lexical clean-up would not.
+    /// </summary>
+    [UnsupportedOSPlatform("windows")]
+    private static (Candidate Kind, string? Canonical) PosixCandidate(string path)
+    {
+        if (RealPath(path) is not string canonical)
+        {
+            return (Candidate.Missing, null);
+        }
+
+        if (!File.Exists(canonical))
+        {
+            return (Directory.Exists(canonical) ? Candidate.NotExecutable : Candidate.Missing, null);
+        }
+
+        const UnixFileMode anyExecute = UnixFileMode.UserExecute | UnixFileMode.GroupExecute | UnixFileMode.OtherExecute;
+        return (File.GetUnixFileMode(canonical) & anyExecute) != 0
+            ? (Candidate.Executable, canonical)
+            : (Candidate.NotExecutable, null);
+    }
+
+    [UnsupportedOSPlatform("windows")]
+    private static string? RealPath(string path)
+    {
+        nint resolved = RealPathNative(path, 0);
+        if (resolved == 0)
+        {
+            return null;
+        }
+
+        try
+        {
+            return Marshal.PtrToStringUTF8(resolved);
+        }
+        finally
+        {
+            Free(resolved);
+        }
+    }
+
+    [LibraryImport(LibC, EntryPoint = "realpath", StringMarshalling = StringMarshalling.Utf8)]
+    private static partial nint RealPathNative(string path, nint resolved);
+
+    [LibraryImport(LibC, EntryPoint = "free")]
+    private static partial void Free(nint pointer);
+
+    private enum Candidate
+    {
+        Missing,
+        NotExecutable,
+        Executable,
+    }
+}

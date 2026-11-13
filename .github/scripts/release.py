@@ -2,10 +2,11 @@
 """The release workflow's guards, and the one code path that creates a release.
 
 `.github/workflows/release.yml` calls each subcommand as one step, so a step
-that fails names the check that stopped the release. Every check but the
-binary's `--version` stamp, which runs the built binary in the workflow, is here
-rather than inline in the workflow so that `ReleaseScriptTests` can run it
-against planted inputs: a moved tag, a dirty tree, a missing toolchain, a
+that fails names the check that stopped the release. Every check but two is
+here rather than inline in the workflow: the binary's `--version` stamp, which
+runs the built binary, and `sha256sum --check` on the downloaded artifact, both
+pinned by `ReleasePipelineTests`. The rest are here so that
+`ReleaseScriptTests` can run them against planted inputs: a moved tag, a dirty tree, a missing toolchain, a
 symbol file beside a binary, a token inside one, and a release missing an
 asset.
 
@@ -272,6 +273,26 @@ def sha256(path: str) -> str:
     return digest.hexdigest()
 
 
+def version_of(tag: str) -> tuple[int, int, int] | None:
+    match = TAG.fullmatch(tag or "")
+    return (int(match[1]), int(match[2]), int(match[3])) if match else None
+
+
+def make_latest(tag: str) -> str:
+    """Whether publishing this tag's release makes it Latest, which is what a
+    download that names no tag takes: only when no published release
+    has a higher version, so a patch to an older line, or a late re-dispatch,
+    never moves Latest backwards."""
+    listed = get_json(f"{api_base()}/releases?per_page=100")
+    published = [
+        version_of(candidate.get("tag_name", ""))
+        for candidate in (listed if isinstance(listed, list) else [])
+        if not candidate.get("draft") and candidate.get("tag_name") != tag
+    ]
+    highest = max((version for version in published if version is not None), default=None)
+    return "true" if highest is None or version_of(tag) > highest else "false"
+
+
 def find_release(tag: str) -> dict | None:
     """The tag's release, published or draft. The by-tag endpoint returns only
     a published one, so a draft left by an interrupted run is found in the
@@ -361,7 +382,14 @@ def command_publish(args: argparse.Namespace) -> None:
         status, payload = request(
             release["url"],
             method="PATCH",
-            body=json.dumps({"draft": False, "tag_name": args.tag, "target_commitish": args.commit}).encode(),
+            body=json.dumps(
+                {
+                    "draft": False,
+                    "tag_name": args.tag,
+                    "target_commitish": args.commit,
+                    "make_latest": make_latest(args.tag),
+                }
+            ).encode(),
             content_type="application/json",
         )
         if status != 200:

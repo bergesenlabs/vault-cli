@@ -176,6 +176,25 @@ public sealed partial class ReleasePipelineTests
     }
 
     /// <summary>
+    /// The jobs that take the build's artifact check every byte of it against
+    /// SHA256SUMS, strictly, from the directory it was downloaded to, before
+    /// attesting it and before attaching it.
+    /// </summary>
+    [Fact]
+    public void TheDownloadedArtifactIsCheckedBeforeItIsAttestedOrAttached()
+    {
+        Dictionary<string, string[]> jobs = Jobs(Release);
+        foreach ((string job, string user) in new[] { ("attest", "actions/attest-build-provenance@"), ("release", "release.py publish") })
+        {
+            string[] lines = [.. jobs[job].Select(line => line.Trim())];
+            int check = Array.IndexOf(lines, "run: sha256sum --check --strict SHA256SUMS");
+            int use = Array.FindIndex(lines, line => line.Contains(user, StringComparison.Ordinal));
+            Assert.InRange(check, 1, use - 1);
+            Assert.Equal("working-directory: ${{ runner.temp }}/assets/vault-cli-release", lines[check - 1]);
+        }
+    }
+
+    /// <summary>
     /// A pull request restores both release targets' lock files, locked and
     /// audited, so a stale lock file or a vulnerable pack fails the pull
     /// request rather than the next tag.

@@ -424,6 +424,7 @@ public sealed class ReleaseScriptTests
             {
                 Assert.False(update["draft"]!.GetValue<bool>());
                 Assert.Equal(BuiltCommit, update["target_commitish"]!.GetValue<string>());
+                Assert.Equal("true", update["make_latest"]!.GetValue<string>());
             });
         string[] requests = [.. publish.Api.Requests];
         int created = Array.IndexOf(requests, $"POST /repos/{FakeReleasesApi.Repository}/releases");
@@ -433,6 +434,41 @@ public sealed class ReleaseScriptTests
         Assert.InRange(created, 0, uploads[0] - 1);
         Assert.InRange(published, uploads[^1] + 1, requests.Length - 1);
         Assert.Contains($"{Tag} carries", run.Stdout, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// A release published after a higher version, a patch to an older line or
+    /// a late re-dispatch, does not become Latest, which is what a download
+    /// without a tag takes; one above every published version does, and a
+    /// draft or another kind of tag is not a version it is compared with.
+    /// </summary>
+    [ReleaseScriptFact]
+    public void OnlyTheHighestPublishedVersionBecomesLatest()
+    {
+        (string[] Published, string Expected)[] cases =
+        [
+            (["v1.10.0"], "false"),
+            (["v2.0.0", "v1.2.4"], "false"),
+            (["v1.2.2", "v0.9.9"], "true"),
+            (["v1.2.10-rc.1", "edge-v9.0.0"], "true"),
+        ];
+
+        foreach ((string[] published, string expected) in cases)
+        {
+            using PublishFixture publish = new();
+            foreach (string tag in published)
+            {
+                publish.Api.AddRelease(tag, draft: false);
+            }
+
+            publish.Api.AddRelease("v9.9.9", draft: true);
+
+            ScriptRun run = publish.Run();
+
+            Assert.Equal(0, run.ExitCode);
+            JsonObject update = publish.Api.Writes.Single(write => write.ContainsKey("make_latest"));
+            Assert.Equal(expected, update["make_latest"]!.GetValue<string>());
+        }
     }
 
     /// <summary>

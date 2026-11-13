@@ -13,7 +13,8 @@ name: Release
 # and ReleasePipelineTests holds that, along with the permissions each job
 # gets and the runner every job uses. The checks each step makes are in
 # .github/scripts/release.py, where ReleaseScriptTests exercise them, except
-# the built binary's --version stamp, which ReleasePipelineTests pins here.
+# the built binary's --version stamp and the sha256sum checks of the
+# downloaded artifact, which ReleasePipelineTests pins here.
 #
 # Every job runs on linux-1 as the runner account every private repository in
 # the organization shares, so a job from another repository is not isolated

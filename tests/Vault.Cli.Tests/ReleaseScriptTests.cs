@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json.Nodes;
 
 namespace Vault.Cli.Tests;
 
@@ -17,6 +18,12 @@ public sealed class ReleaseScriptTests
     private const string Repository = "bergesenlabs/vault-cli";
 
     private const string Tag = "v1.2.3";
+
+    private const string BuiltCommit = "0123456789abcdef0123456789abcdef01234567";
+
+    private const string OtherCommit = "fedcba9876543210fedcba9876543210fedcba98";
+
+    private static readonly string[] AssetNames = ["vault-1.2.3-linux-x64", "vault-1.2.3-win-x64.exe", "SHA256SUMS"];
 
     [ReleaseScriptFact]
     public void AReleaseTagIsVMajorMinorPatch()
@@ -335,6 +342,169 @@ public sealed class ReleaseScriptTests
         Assert.Contains($"there is no published release for {Tag}", run.Stderr, StringComparison.Ordinal);
     }
 
+    /// <summary>
+    /// Every asset landed, but the tag no longer names the commit they were
+    /// built from, so the release is not what it claims to be.
+    /// </summary>
+    [ReleaseScriptFact]
+    public void ATagMovedByReadBackFailsIt()
+    {
+        using ReleaseFixture release = new() { TagOnGitHub = OtherCommit };
+
+        ScriptRun run = release.ReadBack();
+
+        Assert.Equal(1, run.ExitCode);
+        Assert.Contains($"tag {Tag} has moved: the assets were built from {BuiltCommit} and it names {OtherCommit} now", run.Stderr, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// No release yet: one is created as a draft naming the built commit,
+    /// filled, published naming it again, and read back.
+    /// </summary>
+    [ReleaseScriptFact]
+    public void ANewReleaseIsCreatedAsADraftFilledAndThenPublished()
+    {
+        using PublishFixture publish = new();
+
+        ScriptRun run = publish.Run();
+
+        Assert.Equal(0, run.ExitCode);
+        JsonObject release = Assert.Single(publish.Api.Releases);
+        Assert.False(release["draft"]!.GetValue<bool>());
+        Assert.Equal(AssetNames, FakeReleasesApi.AssetNames(release));
+        Assert.Collection(
+            publish.Api.Writes,
+            create =>
+            {
+                Assert.True(create["draft"]!.GetValue<bool>());
+                Assert.Equal(Tag, create["tag_name"]!.GetValue<string>());
+                Assert.Equal(BuiltCommit, create["target_commitish"]!.GetValue<string>());
+            },
+            update =>
+            {
+                Assert.False(update["draft"]!.GetValue<bool>());
+                Assert.Equal(BuiltCommit, update["target_commitish"]!.GetValue<string>());
+            });
+        string[] requests = [.. publish.Api.Requests];
+        int created = Array.IndexOf(requests, $"POST /repos/{FakeReleasesApi.Repository}/releases");
+        int[] uploads = [.. Enumerable.Range(0, requests.Length).Where(index => requests[index].StartsWith("POST /uploads/", StringComparison.Ordinal))];
+        int published = Array.FindIndex(requests, request => request.StartsWith("PATCH ", StringComparison.Ordinal));
+        Assert.Equal(3, uploads.Length);
+        Assert.InRange(created, 0, uploads[0] - 1);
+        Assert.InRange(published, uploads[^1] + 1, requests.Length - 1);
+        Assert.Contains($"{Tag} carries", run.Stdout, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// A draft an interrupted run left is found in the release list, which
+    /// the by-tag endpoint does not show, and finished rather than
+    /// duplicated; its stale asset is replaced.
+    /// </summary>
+    [ReleaseScriptFact]
+    public void ADraftLeftByAnInterruptedRunIsFinishedNotDuplicated()
+    {
+        using PublishFixture publish = new();
+        publish.Api.AddRelease(Tag, draft: true, (AssetNames[0], Binary(), true));
+
+        ScriptRun run = publish.Run();
+
+        Assert.Equal(0, run.ExitCode);
+        JsonObject release = Assert.Single(publish.Api.Releases);
+        Assert.False(release["draft"]!.GetValue<bool>());
+        Assert.Equal(AssetNames.Order(StringComparer.Ordinal), FakeReleasesApi.AssetNames(release).Order(StringComparer.Ordinal));
+        Assert.DoesNotContain($"POST /repos/{FakeReleasesApi.Repository}/releases", publish.Api.Requests);
+        Assert.Single(publish.Api.Requests, request => request.StartsWith("DELETE ", StringComparison.Ordinal));
+        Assert.Equal(3, publish.Api.Requests.Count(request => request.StartsWith("POST /uploads/", StringComparison.Ordinal)));
+    }
+
+    /// <summary>
+    /// A draft's asset whose digest GitHub does not report cannot be
+    /// compared, and a draft has no downloaders yet, so it is replaced.
+    /// </summary>
+    [ReleaseScriptFact]
+    public void ADraftsAssetWithoutADigestIsReplaced()
+    {
+        using PublishFixture publish = new();
+        publish.Api.AddRelease(Tag, draft: true, (AssetNames[0], publish.Content(AssetNames[0]), false));
+
+        ScriptRun run = publish.Run();
+
+        Assert.Equal(0, run.ExitCode);
+        Assert.Single(publish.Api.Requests, request => request.StartsWith("DELETE ", StringComparison.Ordinal));
+    }
+
+    /// <summary>
+    /// A dispatch that rebuilds a published release produces the same bytes,
+    /// so nothing is uploaded, deleted, created, or changed.
+    /// </summary>
+    [ReleaseScriptFact]
+    public void APublishedReleaseWithTheSameBytesIsLeftAlone()
+    {
+        using PublishFixture publish = new();
+        publish.Api.AddRelease(Tag, draft: false, [.. AssetNames.Select(name => (name, publish.Content(name), true))]);
+
+        ScriptRun run = publish.Run();
+
+        Assert.Equal(0, run.ExitCode);
+        Assert.All(publish.Api.Requests, request => Assert.StartsWith("GET ", request, StringComparison.Ordinal));
+        Assert.Contains("already attached with the same bytes", run.Stdout, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// A published asset with other bytes, or with no digest to compare, is
+    /// refused and left exactly as it is: a reproducible build of one commit
+    /// cannot produce two, and replacing it would change the release under
+    /// whoever downloaded it.
+    /// </summary>
+    [ReleaseScriptFact]
+    public void APublishedAssetWithOtherOrUnverifiableBytesIsRefusedAndKept()
+    {
+        foreach (bool digest in new[] { true, false })
+        {
+            using PublishFixture publish = new();
+            byte[] content = digest ? Binary() : publish.Content(AssetNames[0]);
+            publish.Api.AddRelease(Tag, draft: false, (AssetNames[0], content, digest));
+
+            ScriptRun run = publish.Run();
+
+            Assert.Equal(1, run.ExitCode);
+            Assert.Contains($"{AssetNames[0]} is already on the {Tag} release with different or unverifiable bytes", run.Stderr, StringComparison.Ordinal);
+            Assert.All(publish.Api.Requests, request => Assert.StartsWith("GET ", request, StringComparison.Ordinal));
+        }
+    }
+
+    [ReleaseScriptFact]
+    public void AFailedUploadFailsTheRunAndLeavesTheDraftUnpublished()
+    {
+        using PublishFixture publish = new();
+        publish.Api.UploadFails = System.Net.HttpStatusCode.InternalServerError;
+
+        ScriptRun run = publish.Run();
+
+        Assert.Equal(1, run.ExitCode);
+        Assert.Contains($"uploading {AssetNames[0]} answered 500", run.Stderr, StringComparison.Ordinal);
+        Assert.True(Assert.Single(publish.Api.Releases)["draft"]!.GetValue<bool>());
+        Assert.DoesNotContain(publish.Api.Requests, request => request.StartsWith("PATCH ", StringComparison.Ordinal));
+    }
+
+    /// <summary>
+    /// The tag moved after the build: publishing stops before it creates or
+    /// changes anything.
+    /// </summary>
+    [ReleaseScriptFact]
+    public void ATagMovedBeforePublishingStopsItBeforeAnyWrite()
+    {
+        using PublishFixture publish = new();
+        publish.Api.Tags[Tag] = OtherCommit;
+
+        ScriptRun run = publish.Run();
+
+        Assert.Equal(1, run.ExitCode);
+        Assert.Contains($"tag {Tag} has moved", run.Stderr, StringComparison.Ordinal);
+        Assert.All(publish.Api.Requests, request => Assert.StartsWith("GET ", request, StringComparison.Ordinal));
+        Assert.Empty(publish.Api.Releases);
+    }
+
     private static Dictionary<string, string?> NoApi()
     {
         return new Dictionary<string, string?>(StringComparer.Ordinal);
@@ -486,12 +656,66 @@ public sealed class ReleaseScriptTests
     }
 
     /// <summary>
+    /// The three assets built for <see cref="Tag"/> from
+    /// <see cref="BuiltCommit"/>, release notes, and a fake releases API in
+    /// which the tag names that commit.
+    /// </summary>
+    private sealed class PublishFixture : IDisposable
+    {
+        private readonly Dictionary<string, byte[]> contents = new(StringComparer.Ordinal);
+
+        public PublishFixture()
+        {
+            foreach (string name in AssetNames)
+            {
+                contents[name] = Binary();
+                Local.Write(name, contents[name]);
+            }
+
+            Notes = Notebook.Write("release-notes.md", "### vault 1.2.3\n"u8.ToArray());
+            Api.Tags[Tag] = BuiltCommit;
+        }
+
+        public FakeReleasesApi Api { get; } = new();
+
+        public ScratchDirectory Local { get; } = new();
+
+        public ScratchDirectory Notebook { get; } = new();
+
+        public string Notes { get; }
+
+        public byte[] Content(string name)
+        {
+            return contents[name];
+        }
+
+        public ScriptRun Run()
+        {
+            return ReleaseScript.Run(
+                RepositoryFiles.Root,
+                new Dictionary<string, string?>(StringComparer.Ordinal)
+                {
+                    ["GITHUB_API_URL"] = Api.BaseUrl,
+                    ["GITHUB_REPOSITORY"] = FakeReleasesApi.Repository,
+                },
+                ["publish", "--tag", Tag, "--commit", BuiltCommit, "--directory", Local.Path, "--notes", Notes, .. AssetNames.SelectMany(name => new[] { "--asset", name })]);
+        }
+
+        public void Dispose()
+        {
+            Api.Dispose();
+            Local.Dispose();
+            Notebook.Dispose();
+        }
+    }
+
+    /// <summary>
     /// The three assets built for <see cref="Tag"/>, and a canned published
     /// release that carries each of them whole until a test breaks one.
     /// </summary>
     private sealed class ReleaseFixture : IDisposable
     {
-        private static readonly string[] Names = ["vault-1.2.3-linux-x64", "vault-1.2.3-win-x64.exe", "SHA256SUMS"];
+        private static readonly string[] Names = AssetNames;
 
         public ReleaseFixture()
         {
@@ -516,8 +740,12 @@ public sealed class ReleaseScriptTests
 
         public bool Published { get; init; } = true;
 
+        /// <summary>The commit the tag names on GitHub at read-back.</summary>
+        public string TagOnGitHub { get; set; } = BuiltCommit;
+
         public ScriptRun ReadBack()
         {
+            ApiDirectory.Write($"repos/{Repository}/commits/refs/tags/{Tag}", Encoding.ASCII.GetBytes(TagOnGitHub));
             if (Published)
             {
                 StringBuilder json = new("{\"tag_name\":\"" + Tag + "\",\"draft\":false,\"assets\":[");
@@ -531,7 +759,7 @@ public sealed class ReleaseScriptTests
             return ReleaseScript.Run(
                 RepositoryFiles.Root,
                 Api(ApiDirectory.Path),
-                ["readback", "--tag", Tag, "--directory", Local.Path, .. Names.SelectMany(name => new[] { "--asset", name })]);
+                ["readback", "--tag", Tag, "--commit", BuiltCommit, "--directory", Local.Path, .. Names.SelectMany(name => new[] { "--asset", name })]);
         }
 
         public void Dispose()

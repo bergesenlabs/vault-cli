@@ -1,0 +1,8 @@
+<Project>
+  <!--
+    Empty on purpose. MSBuild imports the first Directory.Build.targets it
+    finds walking up from a project, so this one stops it reaching a file in
+    a parent of the checkout, such as a shared runner's work directory, which
+    would otherwise be built into every target, the release binaries included.
+  -->
+</Project>

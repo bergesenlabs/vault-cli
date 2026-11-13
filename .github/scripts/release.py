@@ -12,8 +12,8 @@ It uses the standard library only, so it runs on the runner's own python3 with
 nothing installed, and talks to the GitHub REST API with the job's
 GITHUB_TOKEN, which is the only credential the release has. The API base comes
 from GITHUB_API_URL. The tests point it at a file:// directory of canned
-answers; urllib reads those the same way, and only the GET paths are tested
-that way.
+answers for the read-only checks, and at a loopback fake of the releases API
+for `publish`.
 
 Subcommands:
 
@@ -158,7 +158,10 @@ def command_toolchain(_: argparse.Namespace) -> None:
 
 
 def git(*arguments: str) -> str:
-    result = subprocess.run(["git", *arguments], capture_output=True, text=True, check=False)
+    # Only the repository's own configuration counts: a global or system
+    # setting such as core.fsmonitor could otherwise answer `git status`.
+    environment = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+    result = subprocess.run(["git", *arguments], capture_output=True, text=True, check=False, env=environment)
     if result.returncode != 0:
         fail(f"git {' '.join(arguments)} failed: {result.stderr.strip()}")
     return result.stdout
@@ -213,9 +216,11 @@ def command_source(args: argparse.Namespace) -> None:
 
 
 def command_inspect(args: argparse.Namespace) -> None:
-    """The directory holds exactly the expected binaries, each non-empty, and
-    nothing in it is source, symbols, configuration, or an agent token. Every
-    problem is listed before failing, so one run shows them all."""
+    """The directory holds exactly the expected binaries, each non-empty, no
+    loose file in it is source, symbols, or configuration, and no file's bytes
+    hold an agent token. A single-file bundle's embedded runtimeconfig and
+    deps files are inside the binary and are not loose files. Every problem is
+    listed before failing, so one run shows them all."""
     root = args.directory
     if not os.path.isdir(root):
         fail(f"{root} is not a directory")
@@ -275,13 +280,16 @@ def find_release(tag: str) -> dict | None:
     return None
 
 
-def create_release(tag: str, notes: str) -> dict:
+def create_release(tag: str, commit: str, notes: str) -> dict:
     """The one place a release is created. It starts as a draft, so nobody
-    can download a release whose assets are still uploading."""
+    can download a release whose assets are still uploading, and it names the
+    built commit, so GitHub can never create the tag from another one."""
     status, payload = request(
         f"{api_base()}/releases",
         method="POST",
-        body=json.dumps({"tag_name": tag, "name": tag, "body": notes, "draft": True}).encode(),
+        body=json.dumps(
+            {"tag_name": tag, "target_commitish": commit, "name": tag, "body": notes, "draft": True}
+        ).encode(),
         content_type="application/json",
     )
     if status != 201:
@@ -301,14 +309,17 @@ def asset_matches(asset: dict, path: str) -> bool | None:
 def command_publish(args: argparse.Namespace) -> None:
     """Find or create the tag's release, attach each asset, publish the draft,
     and read it back. An asset already on the release with the same bytes is
-    kept; one with different bytes fails the run, because a reproducible build
-    of one commit cannot produce two, so a difference means the release would
-    change under its downloaders."""
+    kept. On a published release, one with different bytes, or with no digest
+    to compare, fails the run: a reproducible build of one commit cannot
+    produce two, and replacing it would change the release under whoever
+    downloaded it. A draft has no downloaders, so a draft's stale asset, such
+    as one an interrupted upload left, is replaced."""
     with open(args.notes, encoding="utf-8") as stream:
         notes = stream.read()
+    require_commit(args.tag, args.commit)
     release = find_release(args.tag)
     if release is None:
-        release = create_release(args.tag, notes)
+        release = create_release(args.tag, args.commit, notes)
         print(f"created a draft release for {args.tag}")
     else:
         print(f"found the {'draft ' if release.get('draft') else ''}release for {args.tag}")
@@ -322,7 +333,7 @@ def command_publish(args: argparse.Namespace) -> None:
             if same is True:
                 print(f"{name}: already attached with the same bytes")
                 continue
-            if same is False or not release.get("draft"):
+            if not release.get("draft"):
                 fail(f"{name} is already on the {args.tag} release with different or unverifiable bytes")
             delete_status, _ = request(existing[name]["url"], method="DELETE")
             if delete_status != 204:
@@ -343,20 +354,29 @@ def command_publish(args: argparse.Namespace) -> None:
         status, payload = request(
             release["url"],
             method="PATCH",
-            body=json.dumps({"draft": False, "tag_name": args.tag}).encode(),
+            body=json.dumps({"draft": False, "tag_name": args.tag, "target_commitish": args.commit}).encode(),
             content_type="application/json",
         )
         if status != 200:
             fail(f"publishing the {args.tag} release answered {status}: {payload[:300]!r}")
         print(f"published the {args.tag} release")
 
-    readback(args.tag, args.directory, args.asset)
+    readback(args.tag, args.commit, args.directory, args.asset)
 
 
-def readback(tag: str, directory: str, names: list[str]) -> None:
+def require_commit(tag: str, commit: str) -> None:
+    if not COMMIT.fullmatch(commit or ""):
+        fail(f"'{commit}' is not a full commit id")
+    now = tag_commit(tag)
+    if now != commit:
+        fail(f"tag {tag} has moved: the assets were built from {commit} and it names {now} now")
+
+
+def readback(tag: str, commit: str, directory: str, names: list[str]) -> None:
     """Reading the release back is what proves an upload landed: each expected
     asset is on the published release, non-empty, the size of the local file,
-    and, where GitHub reports a digest, the same SHA-256."""
+    and, where GitHub reports a digest, the same SHA-256; and the tag still
+    names the commit the assets were built from."""
     release = get_json(f"{api_base()}/releases/tags/{urllib.parse.quote(tag, safe='')}")
     if not isinstance(release, dict):
         fail(f"there is no published release for {tag}")
@@ -379,11 +399,12 @@ def readback(tag: str, directory: str, names: list[str]) -> None:
             problems.append(f"{name} on the release does not have the SHA-256 built here")
     if problems:
         fail(f"the {tag} release is not complete: " + "; ".join(problems))
-    print(f"{tag} carries {', '.join(names)}, each whole")
+    require_commit(tag, commit)
+    print(f"{tag} carries {', '.join(names)}, each whole, and names {commit}")
 
 
 def command_readback(args: argparse.Namespace) -> None:
-    readback(args.tag, args.directory, args.asset)
+    readback(args.tag, args.commit, args.directory, args.asset)
 
 
 # ---------------------------------------------------------------- main
@@ -413,6 +434,7 @@ def main(argv: list[str]) -> int:
 
     publish = commands.add_parser("publish")
     publish.add_argument("--tag", required=True)
+    publish.add_argument("--commit", required=True)
     publish.add_argument("--directory", required=True)
     publish.add_argument("--notes", required=True)
     publish.add_argument("--asset", action="append", required=True)
@@ -420,6 +442,7 @@ def main(argv: list[str]) -> int:
 
     back = commands.add_parser("readback")
     back.add_argument("--tag", required=True)
+    back.add_argument("--commit", required=True)
     back.add_argument("--directory", required=True)
     back.add_argument("--asset", action="append", required=True)
     back.set_defaults(run=command_readback)

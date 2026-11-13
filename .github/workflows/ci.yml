@@ -45,6 +45,17 @@ jobs:
         with:
           global-json-file: global.json
 
+      # The release targets restore into their own lock files, with the
+      # native AOT compiler packages and the runtime packs. Restoring them
+      # here, locked and audited, fails a pull request that leaves one stale
+      # or brings a vulnerable pack, rather than the next tag. It runs before
+      # the default restore, which then rewrites the assets file the build
+      # reads.
+      - name: Restore and audit the release targets
+        run: |
+          dotnet restore src/Vault.Cli/Vault.Cli.csproj -p:RuntimeIdentifier=linux-x64 --locked-mode
+          dotnet restore src/Vault.Cli/Vault.Cli.csproj -p:RuntimeIdentifier=win-x64 --locked-mode
+
       - name: Restore locked dependencies
         run: dotnet restore --locked-mode
 

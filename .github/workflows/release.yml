@@ -58,7 +58,7 @@ jobs:
 
       - name: Validate the tag
         id: tag
-        run: python3 .github/scripts/release.py tag "$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+        run: python3 -I .github/scripts/release.py tag "$RELEASE_TAG" >> "$GITHUB_OUTPUT"
 
       # The commit this run builds is the one checked out now. A tag push
       # also carries the commit it pushed, and the two must agree. From here
@@ -75,11 +75,11 @@ jobs:
             echo "::error::The push named ${PUSHED_COMMIT} but the checkout is at ${commit}." >&2
             exit 1
           fi
-          python3 .github/scripts/release.py source --tag "$RELEASE_TAG" --commit "$commit" --pristine
+          python3 -I .github/scripts/release.py source --tag "$RELEASE_TAG" --commit "$commit" --pristine
           echo "commit=${commit}" >> "$GITHUB_OUTPUT"
 
       - name: Check the native AOT toolchain
-        run: python3 .github/scripts/release.py toolchain
+        run: python3 -I .github/scripts/release.py toolchain
 
       - name: Set up .NET SDK
         uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
@@ -88,9 +88,13 @@ jobs:
         with:
           global-json-file: global.json
 
+      # A package cache of this job's own: the default one is shared with
+      # every job the runner account runs, and locked restore checks a
+      # package's recorded hash, not the extracted files a build executes.
       - name: Build twice and verify the builds are identical
         env:
           VERSION: ${{ steps.tag.outputs.version }}
+          NUGET_PACKAGES: ${{ runner.temp }}/nuget-packages
         run: bash .github/scripts/build-binaries.sh "$VERSION" "$RUNNER_TEMP/vault-cli-build"
 
       # Nothing left in the working tree was compiled in, and the tag has not
@@ -99,14 +103,14 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
           COMMIT: ${{ steps.source.outputs.commit }}
-        run: python3 .github/scripts/release.py source --tag "$RELEASE_TAG" --commit "$COMMIT"
+        run: python3 -I .github/scripts/release.py source --tag "$RELEASE_TAG" --commit "$COMMIT"
 
       - name: Inspect the build output
         run: |
           set -euo pipefail
           build="$RUNNER_TEMP/vault-cli-build/first"
-          python3 .github/scripts/release.py inspect "$build/linux-x64" --expect vault
-          python3 .github/scripts/release.py inspect "$build/win-x64" --expect vault.exe
+          python3 -I .github/scripts/release.py inspect "$build/linux-x64" --expect vault
+          python3 -I .github/scripts/release.py inspect "$build/win-x64" --expect vault.exe
 
       - name: Stage the release assets
         env:
@@ -123,7 +127,7 @@ jobs:
           install -m 0755 "$build/linux-x64/vault" "$staged/$linux"
           install -m 0644 "$build/win-x64/vault.exe" "$staged/$windows"
           (cd "$staged" && sha256sum "$linux" "$windows" > SHA256SUMS)
-          python3 .github/scripts/release.py inspect "$staged" \
+          python3 -I .github/scripts/release.py inspect "$staged" \
             --expect "$linux" --expect "$windows" --expect SHA256SUMS
 
           # The binary names the release it was stamped with.
@@ -133,9 +137,14 @@ jobs:
             exit 1
           fi
 
-          # The glibc floor: the build host's, which docs/cli.md names, and
-          # the newest symbol version the binary itself requires.
-          host_glibc="$(ldd --version | head -n 1)"
+          # The toolchain the binaries were built with, which a rebuild has to
+          # match to get the same bytes, and the glibc floor: the build host's,
+          # and the newest glibc symbol the binary itself requires.
+          os_name="$(. /etc/os-release && echo "$PRETTY_NAME")"
+          host_glibc="$(getconf GNU_LIBC_VERSION)"
+          clang_version="$(clang --version | sed -n 1p)"
+          linker_version="$(ld --version | sed -n 1p)"
+          sdk_version="$(dotnet --version)"
           required="$(objdump -T "$staged/$linux" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -n 1)"
           {
             echo "### vault ${VERSION}"
@@ -146,7 +155,8 @@ jobs:
             echo "| --- | --- |"
             while read -r hash name; do echo "| \`${name}\` | \`${hash}\` |"; done < "$staged/SHA256SUMS"
             echo
-            echo "linux-x64 build host: ${host_glibc}. Newest glibc symbol the binary requires: ${required}."
+            echo "Toolchain: ${os_name}, ${host_glibc}, ${clang_version}, ${linker_version}, .NET SDK ${sdk_version}."
+            echo "Newest glibc symbol the linux-x64 binary requires: ${required}."
           } > "$RUNNER_TEMP/vault-cli-release-notes.md"
           cat "$RUNNER_TEMP/vault-cli-release-notes.md" >> "$GITHUB_STEP_SUMMARY"
 
@@ -182,16 +192,16 @@ jobs:
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: vault-cli-${{ needs.build.outputs.version }}-${{ needs.build.outputs.commit }}
-          path: assets
+          path: ${{ runner.temp }}/assets
 
       - name: Confirm the bytes are the ones the build hashed
-        working-directory: assets/vault-cli-release
+        working-directory: ${{ runner.temp }}/assets/vault-cli-release
         run: sha256sum --check --strict SHA256SUMS
 
       - name: Attest the exact release bytes
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-path: assets/vault-cli-release/vault-*
+          subject-path: ${{ runner.temp }}/assets/vault-cli-release/vault-*
 
   release:
     name: attach to the tag's release
@@ -219,7 +229,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
           COMMIT: ${{ needs.build.outputs.commit }}
-        run: python3 .github/scripts/release.py source --tag "$RELEASE_TAG" --commit "$COMMIT" --pristine
+        run: python3 -I .github/scripts/release.py source --tag "$RELEASE_TAG" --commit "$COMMIT" --pristine
 
       - name: Download the release assets
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -235,10 +245,12 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.build.outputs.version }}
+          COMMIT: ${{ needs.build.outputs.commit }}
         run: |
           set -euo pipefail
-          python3 .github/scripts/release.py publish \
+          python3 -I .github/scripts/release.py publish \
             --tag "$RELEASE_TAG" \
+            --commit "$COMMIT" \
             --directory "$RUNNER_TEMP/assets/vault-cli-release" \
             --notes "$RUNNER_TEMP/assets/vault-cli-release-notes.md" \
             --asset "vault-${VERSION}-linux-x64" \

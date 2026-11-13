@@ -21,8 +21,6 @@ public sealed partial class ReleasePipelineTests
 
     private const string Runner = "[self-hosted, bergesen-big, Linux]";
 
-    private static readonly string[] ElevatedPermissions = ["contents: write", "id-token: write", "attestations: write", "packages: write"];
-
     /// <summary>
     /// A tag push matching <c>v*</c>, and a dispatch naming a tag, and nothing
     /// else: no pull request, fork, schedule, or chained trigger can start a
@@ -84,9 +82,11 @@ public sealed partial class ReleasePipelineTests
     }
 
     /// <summary>
-    /// No workflow a pull request can start holds an elevated permission or
-    /// reaches the release script, and outside the release workflow no job
-    /// holds one at all.
+    /// No workflow but the release can write anything: each other workflow,
+    /// a pull request's included, declares its permissions at the top, so
+    /// none falls back to the repository default, and every permission it or
+    /// any of its jobs declares is <c>read</c> or <c>none</c>. None of them
+    /// reaches the release script or the attestation action.
     /// </summary>
     [Fact]
     public void NoPublishingJobIsReachableFromAPullRequest()
@@ -95,22 +95,76 @@ public sealed partial class ReleasePipelineTests
         {
             string[] lines = Lines(workflow);
             string triggers = string.Join('\n', Block(lines, "on"));
-            bool fromPullRequest = PullRequestTrigger().IsMatch(triggers);
-            string text = string.Join('\n', lines);
             if (workflow == Release)
             {
-                Assert.False(fromPullRequest, $"{workflow} has a pull request trigger.");
+                Assert.False(PullRequestTrigger().IsMatch(triggers), $"{workflow} has a pull request trigger.");
                 continue;
             }
 
-            foreach (string permission in ElevatedPermissions)
-            {
-                Assert.DoesNotContain(permission, text, StringComparison.Ordinal);
-            }
+            string[] declared =
+            [
+                .. Block(lines, "permissions"),
+                .. Jobs(workflow).Values.Where(job => job.Any(line => line.StartsWith("    permissions:", StringComparison.Ordinal)))
+                    .SelectMany(job => Block(job, "permissions", indent: 4)),
+            ];
+            Assert.NotEmpty(declared);
+            Assert.All(declared, line => Assert.Matches(@"^[a-z-]+: (read|none)$", line.Trim()));
+            Assert.DoesNotContain(lines, line => line.Contains("write-all", StringComparison.Ordinal));
 
+            string text = string.Join('\n', lines);
             Assert.DoesNotContain("release.py", text, StringComparison.Ordinal);
             Assert.DoesNotContain("actions/attest", text, StringComparison.Ordinal);
         }
+    }
+
+    /// <summary>
+    /// The build reads nothing another job on the shared runner could have
+    /// planted: its own package cache, nuget.org as the only source, no
+    /// <c>Directory.Build.targets</c> from above the checkout, and the release
+    /// script run in Python's isolated mode, so no user site-packages load
+    /// into a job that can write the release.
+    /// </summary>
+    [Fact]
+    public void TheBuildReadsNoInputFromOutsideTheCheckout()
+    {
+        string[] build = Jobs(Release)["build"];
+        int step = Array.FindIndex(build, line => line.Contains("build-binaries.sh", StringComparison.Ordinal));
+        int name = Array.FindLastIndex(build, step, line => line.TrimStart().StartsWith("- name:", StringComparison.Ordinal));
+        Assert.Contains(build[name..step], line => line.Trim() == "NUGET_PACKAGES: ${{ runner.temp }}/nuget-packages");
+
+        string[] calls = [.. Lines(Release).Where(line => line.Contains("release.py", StringComparison.Ordinal) && !line.TrimStart().StartsWith("--", StringComparison.Ordinal))];
+        Assert.NotEmpty(calls);
+        Assert.All(calls, line => Assert.Contains("python3 -I .github/scripts/release.py", line, StringComparison.Ordinal));
+
+        string config = RepositoryFiles.ReadAllText("nuget.config");
+        Assert.Contains("<clear />", config, StringComparison.Ordinal);
+        Assert.Single(SourceEntry().Matches(config));
+        Assert.Contains("<add key=\"nuget.org\" value=\"https://api.nuget.org/v3/index.json\" />", config, StringComparison.Ordinal);
+        Assert.Contains("<package pattern=\"*\" />", config, StringComparison.Ordinal);
+
+        string targets = RepositoryFiles.ReadAllText("Directory.Build.targets");
+        Assert.Equal("<Project></Project>", CommentOrSpace().Replace(targets, string.Empty));
+    }
+
+    /// <summary>
+    /// A pull request restores both release targets' lock files, locked and
+    /// audited, so a stale lock file or a vulnerable pack fails the pull
+    /// request rather than the next tag.
+    /// </summary>
+    [Fact]
+    public void PullRequestsRestoreTheReleaseTargetsLocked()
+    {
+        string[] quality = Jobs(".github/workflows/ci.yml")["quality"];
+        foreach (string runtime in new[] { "linux-x64", "win-x64" })
+        {
+            Assert.Contains(
+                quality,
+                line => line.Trim() == $"dotnet restore src/Vault.Cli/Vault.Cli.csproj -p:RuntimeIdentifier={runtime} --locked-mode");
+        }
+
+        int targets = Array.FindIndex(quality, line => line.Contains("-p:RuntimeIdentifier=linux-x64 --locked-mode", StringComparison.Ordinal));
+        int restore = Array.FindIndex(quality, line => line.Trim() == "run: dotnet restore --locked-mode");
+        Assert.InRange(targets, 0, restore - 1);
     }
 
     /// <summary>
@@ -194,7 +248,14 @@ public sealed partial class ReleasePipelineTests
         Assert.All(new[] { pristine, toolchain, twice, again, inspect, upload }, index => Assert.True(index >= 0));
         Assert.True(pristine < twice && toolchain < twice && twice < again && again < inspect && inspect < upload);
 
-        Assert.Contains(Jobs(Release)["release"], line => line.Contains("release.py source", StringComparison.Ordinal));
+        // The release job's own guard runs before it attaches anything, and
+        // the publish names the built commit.
+        string[] release = Jobs(Release)["release"];
+        int guard = Array.FindIndex(release, line => line.Contains("release.py source", StringComparison.Ordinal));
+        int publish = Array.FindIndex(release, line => line.Contains("release.py publish", StringComparison.Ordinal));
+        Assert.InRange(guard, 0, publish - 1);
+        Assert.Contains(release[publish..], line => line.Trim() == "--commit \"$COMMIT\" \\");
+        Assert.Contains(release, line => line.Trim() == "COMMIT: ${{ needs.build.outputs.commit }}");
     }
 
     /// <summary>
@@ -238,6 +299,12 @@ public sealed partial class ReleasePipelineTests
 
     [GeneratedRegex(@"f""\{api_base\(\)\}/releases"",\s*method=""POST""")]
     private static partial Regex ReleaseCreation();
+
+    [GeneratedRegex(@"<add key=")]
+    private static partial Regex SourceEntry();
+
+    [GeneratedRegex(@"<!--.*?-->|\s", RegexOptions.Singleline)]
+    private static partial Regex CommentOrSpace();
 
     [GeneratedRegex(@"\bcreate_release\(args\.tag")]
     private static partial Regex CreateReleaseCall();

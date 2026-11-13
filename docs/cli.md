@@ -63,24 +63,29 @@ For `v0.1.0` those are `vault-0.1.0-linux-x64`, `vault-0.1.0-win-x64.exe`, and
 credential that can read it; `gh` signed in as such an account is the simplest.
 Leave the tag off `gh release download` to take the latest release.
 
-On Linux:
+On Linux, where each step runs only if the one before it succeeded, so a file
+that fails its checksum is never installed:
 
 ```sh
-gh release download v0.1.0 --repo bergesenlabs/vault-cli --pattern 'vault-*-linux-x64' --pattern SHA256SUMS
-sha256sum --check --ignore-missing SHA256SUMS
-install -m 0755 vault-0.1.0-linux-x64 ~/.local/bin/vault
-vault --version
+gh release download v0.1.0 --repo bergesenlabs/vault-cli --pattern 'vault-*-linux-x64' --pattern SHA256SUMS \
+  && sha256sum --check --ignore-missing SHA256SUMS \
+  && install -D -m 0755 vault-0.1.0-linux-x64 ~/.local/bin/vault \
+  && ~/.local/bin/vault --version
 ```
 
-On Windows, in PowerShell:
+On Windows, in PowerShell, where the install is inside the branch the checksum
+decides, so it never runs after a mismatch or a missing line:
 
 ```powershell
 gh release download v0.1.0 --repo bergesenlabs/vault-cli --pattern 'vault-*-win-x64.exe' --pattern SHA256SUMS
 $expected = ((Get-Content SHA256SUMS | Where-Object { $_ -like '*  vault-0.1.0-win-x64.exe' }) -split ' ')[0]
-if ((Get-FileHash vault-0.1.0-win-x64.exe -Algorithm SHA256).Hash -ne $expected) { throw 'SHA-256 mismatch' }
-New-Item -ItemType Directory -Force "$env:LOCALAPPDATA\Programs\vault" | Out-Null
-Move-Item -Force vault-0.1.0-win-x64.exe "$env:LOCALAPPDATA\Programs\vault\vault.exe"
-& "$env:LOCALAPPDATA\Programs\vault\vault.exe" --version
+if (-not $expected -or (Get-FileHash vault-0.1.0-win-x64.exe -Algorithm SHA256).Hash -ne $expected) {
+    throw 'SHA-256 mismatch'
+} else {
+    New-Item -ItemType Directory -Force "$env:LOCALAPPDATA\Programs\vault" | Out-Null
+    Move-Item -Force vault-0.1.0-win-x64.exe "$env:LOCALAPPDATA\Programs\vault\vault.exe"
+    & "$env:LOCALAPPDATA\Programs\vault\vault.exe" --version
+}
 ```
 
 `vault --version` prints `vault <version>`, the version the user agent also
@@ -88,26 +93,29 @@ carries, and reads no configuration.
 
 What each binary needs:
 
-- **linux-x64** needs no .NET runtime. It links against glibc, and runs only
-  where the glibc is at least the release build host's: **glibc 2.39**
-  (Ubuntu 24.04, Debian 13, Fedora 40, or later). It also loads ICU (the
-  `libicu` package), as every .NET application does for Unicode normalization
-  and international host names. A musl image such as Alpine is not a target.
+- **linux-x64** needs no .NET runtime. It links against glibc. Releases are
+  built and tested on **glibc 2.39** (Ubuntu 24.04), which is the supported
+  floor; each release's notes also name the newest glibc symbol its binary
+  requires, `GLIBC_2.34` for `v0.1.0`, below which it cannot start. It also
+  loads ICU (the `libicu` package) at run time, for Unicode normalization and
+  international host names. A musl image such as Alpine is not a target.
 - **win-x64** is not native AOT, because native AOT cannot be built for
   Windows from the Linux release runner. It bundles the .NET runtime instead,
   so it needs nothing installed, but it is larger (about 15 MB) and starts more
   slowly than the Linux binary. It is not Authenticode signed.
 
 **Provenance.** Every release builds each target twice from the tag's commit
-and fails on any byte of difference, so the binaries are reproducible: anyone
-who can read the repository can check out the tag and run
-`.github/scripts/build-binaries.sh <version> <output>` on x86-64 Linux, with
-the SDK `global.json` pins, `clang`, and the zlib headers, and get the same
-bytes as `SHA256SUMS` names. GitHub stores build provenance attestations only
-for public repositories on this organization's plan, so a release of this
-private repository carries none; once the repository is public, the release
-attests both binaries and `gh attestation verify <file> --repo
-bergesenlabs/vault-cli` checks one.
+on the release runner and fails on any byte of difference. Each release's
+notes record the toolchain it was built with: the distribution, glibc, clang,
+the linker, and the .NET SDK. Running
+`.github/scripts/build-binaries.sh <version> <output>` from the tag on that
+toolchain gives the bytes `SHA256SUMS` names; native AOT links the build
+host's C runtime objects, so a different clang, linker, or distribution can
+give different `linux-x64` bytes without anything being wrong. GitHub stores
+build provenance attestations only for public repositories on this
+organization's plan, so a release of this private repository carries none;
+once the repository is public, the release attests both binaries and
+`gh attestation verify <file> --repo bergesenlabs/vault-cli` checks one.
 
 To build from a checkout instead, with the .NET SDK that `global.json` pins:
 

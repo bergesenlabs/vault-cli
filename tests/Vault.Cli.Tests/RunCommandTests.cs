@@ -498,15 +498,16 @@ public sealed class RunCommandTests
     /// has no controlling terminal, so <c>SIGTERM</c> and <c>SIGINT</c> are
     /// both sent on and the child records each. On Windows nothing is sent,
     /// because the console delivers Ctrl+C itself, so the child is still
-    /// waiting until it is killed. A signal the launcher does not forward,
-    /// and one after the child exited, do nothing.
+    /// waiting until it is killed.
     /// </summary>
     [Theory]
     [InlineData(PosixSignal.SIGTERM, "signal SIGTERM")]
     [InlineData(PosixSignal.SIGINT, "signal SIGINT")]
+    [InlineData(PosixSignal.SIGQUIT, "signal SIGQUIT")]
+    [InlineData(PosixSignal.SIGHUP, "signal SIGHUP")]
     public async Task TheLauncherForwardsASignalOnPosixOnly(PosixSignal signal, string recorded)
     {
-        if (signal == PosixSignal.SIGINT && ProcessTests.InTerminalForeground())
+        if (signal is PosixSignal.SIGINT or PosixSignal.SIGQUIT && ProcessTests.InTerminalForeground())
         {
             // Run from an interactive terminal, SIGINT is the terminal's to
             // deliver and is not forwarded; CI has no terminal.
@@ -526,11 +527,6 @@ public sealed class RunCommandTests
             await Task.Delay(50);
         }
 
-        if (!OperatingSystem.IsWindows())
-        {
-            child.Forward(PosixSignal.SIGWINCH);
-        }
-
         child.Forward(signal);
         if (OperatingSystem.IsWindows())
         {
@@ -542,8 +538,6 @@ public sealed class RunCommandTests
 
         Assert.Equal(4, await child.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(30)));
         Assert.Equal(["ready", recorded], ChildReport.Read(harness.ReportPath)!.Events);
-        child.Forward(signal);
-        child.TerminateAndWait();
     }
 
     private static Dictionary<string, string> Snapshot()

@@ -68,11 +68,11 @@ internal abstract class ChildProcess : IDisposable
 /// foreground process group of its controlling terminal. There, a Ctrl+C or
 /// a Ctrl+Backslash typed at the terminal has already reached the child,
 /// which shares that group, and a second copy would land in the child's own
-/// handler for the first. On Windows the console delivers Ctrl+C,
-/// Ctrl+Break, and a closing window to every process attached to it, the
-/// child included, so nothing is sent on; the CLI only keeps itself alive
-/// until the child exits, which for a closing window Windows allows for a
-/// few seconds.
+/// handler for the first. On Windows the console delivers Ctrl+C and
+/// Ctrl+Break to every process attached to it, the child included, so
+/// nothing is sent on; the CLI only keeps itself alive until the child exits.
+/// A closing console, a log-off, or a shutdown ends the CLI as soon as its
+/// handler returns, and the child receives the same event on its own.
 /// </para>
 /// </remarks>
 internal sealed partial class ProcessChildLauncher : ChildLauncher

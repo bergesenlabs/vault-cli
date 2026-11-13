@@ -562,7 +562,8 @@ vault run --secret PW=3f2a8c1e-5b7d-4e9f-a0c1-2d3e4f5a6b7c/Password -- python sy
 in the reference syntax under "References", then starts the command after `--`
 with each value in its environment under its name, waits for it, and exits
 with its status. Everything after the first `--` is the child's command line,
-passed on exactly as given and never read by the CLI. Nothing else changes:
+passed on exactly as given; the CLI reads it only to find the command and to
+apply the shell rule below. Nothing else changes:
 the CLI's own environment and the calling shell's are never touched, and no
 value is written to a file, put on the child's command line, or printed.
 
@@ -639,16 +640,19 @@ beside each command it applies to.
 
 ### Signals and Ctrl+C
 
-Before the child starts, Ctrl+C, Ctrl+Break, `SIGTERM`, `SIGQUIT`, or
-`SIGHUP` stops the run with 115 and no child. Once it has started, the CLI
-never exits before the child does. On Linux and macOS `SIGTERM` and `SIGHUP`
-are forwarded to the child, and so are `SIGINT` and `SIGQUIT`, except when the
-CLI is in the foreground process group of its terminal: there a Ctrl+C or a
-Ctrl+Backslash typed at the terminal has already reached the child, and a
-second copy would interrupt the child's own handling of the first. On Windows
-the console sends Ctrl+C, Ctrl+Break, and a closing window to every process
-attached to it, the child included, so the CLI only stays until the child
-exits; for a closing window Windows allows a few seconds.
+Before the child starts, Ctrl+C, `SIGTERM`, and on Linux and macOS `SIGQUIT`
+and `SIGHUP`, or on Windows Ctrl+Break, stop the run with 115 and no child.
+Once it has started, the CLI waits for the child and does not exit before it.
+On Linux and macOS `SIGTERM` and `SIGHUP` are forwarded to the child, and so
+are `SIGINT` and `SIGQUIT`, except when the CLI is in the foreground process
+group of its terminal: there a Ctrl+C or a Ctrl+Backslash typed at the
+terminal has already reached the child, and a second copy would interrupt the
+child's own handling of the first. On Windows the console sends Ctrl+C and
+Ctrl+Break to every process attached to it, the child included, so the CLI
+only stays until the child exits. A closing console window, a log-off, or a
+shutdown is the exception: Windows ends the CLI as soon as it has been told,
+whatever the CLI asks, so it cannot report 115 or wait, and the child receives
+the same event on its own.
 
 A signal sent to the CLI's whole process group, as systemd does by default
 and as GNU `timeout` does unless given `--foreground`, reaches the child
@@ -769,7 +773,7 @@ code; a test holds the two tables to the same codes and meanings.
 | 112 | Incomplete: the server marked a result truncated where a complete one was required | `vault list` and `vault search` with `--complete`, and every command that takes a reference when the search that resolves a name reference was truncated |
 | 113 | Interactive shell refused as the target | `vault run`, before any request, for a shell with nothing to run, unless `--allow-interactive-shell` is given |
 | 114 | Child could not be started: not found or not executable | `vault run`, before any request, for a command not found, not executable, or on Windows a batch file, and for a start the operating system refuses |
-| 115 | Interrupted before any child was started | every command, on Ctrl+C, Ctrl+Break, `SIGTERM`, `SIGQUIT`, or `SIGHUP` before anything is written, and `vault run` before its child starts; a write interrupted in flight says it may have been applied |
+| 115 | Interrupted before any child was started | every command, on Ctrl+C, `SIGTERM`, Ctrl+Break on Windows, or `SIGQUIT` and `SIGHUP` on Linux and macOS, before anything is written, and `vault run` before its child starts; a write interrupted in flight says it may have been applied |
 | 116 | Delivery to the child failed after it started; the child is terminated | nothing yet: `vault run`'s delivery outside the environment, [vault-cli#3](https://github.com/bergesenlabs/vault-cli/issues/3) |
 | 117 | Internal error in the CLI; a started child is terminated | every command, including a write error on stdout part way through the output; `vault run` after its child started, once the child is killed and reaped |
 | 118 | Version conflict: the server answered 412 to every attempt, because the entry changed between the read a write was built from and the write | every command, by the status alone, though Vault answers 412 only to a write that sent `If-Match`: `vault set`, `vault unset`, and `vault delete` after the write was tried three times, each from a fresh read, with nothing written; any other command after its one request, unretried |

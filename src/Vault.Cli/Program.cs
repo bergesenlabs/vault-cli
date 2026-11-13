@@ -17,7 +17,9 @@ internal static class Program
             using PosixSignalRegistration? sigint = OnSignal(PosixSignal.SIGINT, interrupt);
             using PosixSignalRegistration? sigterm = OnSignal(PosixSignal.SIGTERM, interrupt);
             using PosixSignalRegistration? sigquit = OnSignal(PosixSignal.SIGQUIT, interrupt);
-            using PosixSignalRegistration? sighup = OnSignal(PosixSignal.SIGHUP, interrupt);
+            using PosixSignalRegistration? sighup = OperatingSystem.IsWindows()
+                ? null
+                : OnSignal(PosixSignal.SIGHUP, interrupt);
             await using Stream stdout = Console.OpenStandardOutput();
             return await VaultCli.RunAsync(new CliInvocation(
                 args,
@@ -56,10 +58,13 @@ internal static class Program
 
     /// <summary>
     /// Ctrl+C, <c>SIGTERM</c>, <c>SIGQUIT</c> (Ctrl+Break on Windows), and
-    /// <c>SIGHUP</c> cancel the run rather than kill the process, so it exits
-    /// 115 on its own terms with nothing on stdout. Once <c>vault run</c> has
-    /// started its child, they are the child's instead, and the CLI stays
-    /// until the child exits.
+    /// on POSIX <c>SIGHUP</c> cancel the run rather than kill the process, so
+    /// it exits 115 on its own terms with nothing on stdout. Once
+    /// <c>vault run</c> has started its child, they are the child's instead,
+    /// and the CLI stays until the child exits. On Windows <c>SIGTERM</c> is
+    /// a log-off or a shutdown, after which Windows ends the process as soon
+    /// as the handler returns, whatever it asked; there is no SIGHUP handler
+    /// there, because a closing console is the same.
     /// </summary>
     private static PosixSignalRegistration? OnSignal(PosixSignal signal, CliInterrupt interrupt)
     {

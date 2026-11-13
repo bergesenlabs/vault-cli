@@ -198,6 +198,13 @@ public sealed class RunRulesTests
     [InlineData("dash", "-i script.sh", true)]
     [InlineData("bash", "-C script.sh", false)]
     [InlineData("bash", "--interactive", true)]
+    [InlineData("bash", "--interactive script.sh", true)]
+    [InlineData("zsh", "--emulate sh", true)]
+    [InlineData("zsh", "--emulate=sh", true)]
+    [InlineData("zsh", "--emulate sh script.zsh", false)]
+    [InlineData("mksh", "-T 3", true)]
+    [InlineData("mksh", "-T 3 script.sh", false)]
+    [InlineData("lksh", "-T 3", true)]
     [InlineData("csh", "-c true", false)]
     [InlineData("tcsh", "", true)]
     [InlineData("pwsh", "", true)]
@@ -263,6 +270,9 @@ public sealed class RunRulesTests
     [InlineData("sh", "busybox", "", "sh")]
     [InlineData("sh", "busybox", "script.sh", null)]
     [InlineData("ls", "busybox", "", null)]
+    [InlineData("busybox64", "busybox64", "", "busybox")]
+    [InlineData("busybox64u", "busybox64u", "sh", "sh")]
+    [InlineData("sh", "busybox64", "", "sh")]
     public void EitherNameMakesItAShell(string started, string canonical, string arguments, string? refusal)
     {
         Assert.Equal(refusal, InteractiveShell.Refusal(started, canonical, Split(arguments), windows: false));

@@ -74,14 +74,14 @@ internal static class InteractiveShell
     public static string? Refusal(string startedName, string canonicalName, IReadOnlyList<string> arguments, bool windows)
     {
         ArgumentNullException.ThrowIfNull(arguments);
-        if (startedName == BusyBox || canonicalName == BusyBox)
+        if (IsBusyBox(startedName) || IsBusyBox(canonicalName))
         {
             return BusyBoxRefusal(startedName, arguments);
         }
 
         foreach (string name in new[] { startedName, canonicalName }.Distinct(StringComparer.Ordinal))
         {
-            bool interactive = (PosixShells.Contains(name) && IsInteractivePosix(arguments))
+            bool interactive = (PosixShells.Contains(name) && IsInteractivePosix(arguments, name))
                 || (StrictShells.Contains(name) && IsInteractiveStrict(arguments))
                 || (PowerShells.Contains(name) && IsInteractivePowerShell(arguments, windows))
                 || (windows && name == Cmd && IsInteractiveCmd(arguments));
@@ -116,12 +116,21 @@ internal static class InteractiveShell
         return name.ToLowerInvariant();
     }
 
+    /// <summary>
+    /// BusyBox by any of its release names, such as busybox-w32's
+    /// <c>busybox64</c> and <c>busybox64u</c>.
+    /// </summary>
+    private static bool IsBusyBox(string name)
+    {
+        return name.StartsWith(BusyBox, StringComparison.Ordinal);
+    }
+
     private static string? BusyBoxRefusal(string startedName, IReadOnlyList<string> arguments)
     {
-        if (startedName != BusyBox)
+        if (!IsBusyBox(startedName))
         {
             // Started through a link, BusyBox runs the applet the link names.
-            return PosixShells.Contains(startedName) && IsInteractivePosix(arguments) ? startedName : null;
+            return PosixShells.Contains(startedName) && IsInteractivePosix(arguments, startedName) ? startedName : null;
         }
 
         if (arguments.Count == 0)
@@ -130,17 +139,20 @@ internal static class InteractiveShell
         }
 
         string applet = Path.GetFileName(arguments[0]);
-        return PosixShells.Contains(applet) && IsInteractivePosix([.. arguments.Skip(1)]) ? applet : null;
+        return PosixShells.Contains(applet) && IsInteractivePosix([.. arguments.Skip(1)], applet) ? applet : null;
     }
 
     /// <summary>
     /// A POSIX shell's options, up to the first operand: <c>-i</c> or
     /// <c>-s</c> anywhere in a cluster is interactive, <c>-c</c> is a command
     /// string, and an operand is a script. <c>-o</c> and <c>-O</c> take the
-    /// next argument, as do bash's <c>--rcfile</c> and <c>--init-file</c>.
+    /// next argument, as do bash's <c>--rcfile</c> and <c>--init-file</c>,
+    /// zsh's <c>--emulate</c>, and mksh's <c>-T</c>, which names a terminal to
+    /// be interactive on.
     /// </summary>
-    private static bool IsInteractivePosix(IReadOnlyList<string> arguments)
+    private static bool IsInteractivePosix(IReadOnlyList<string> arguments, string shell)
     {
+        bool terminalOption = shell is "mksh" or "lksh";
         bool command = false;
         int index = 0;
         while (index < arguments.Count)
@@ -157,7 +169,9 @@ internal static class InteractiveShell
                 string name = argument.Split('=', 2)[0];
                 switch (name)
                 {
-                    case "--rcfile" or "--init-file":
+                    case "--interactive":
+                        return true;
+                    case "--rcfile" or "--init-file" or "--emulate":
                         index += argument.Contains('=', StringComparison.Ordinal) ? 1 : 2;
                         continue;
                     default:
@@ -180,7 +194,7 @@ internal static class InteractiveShell
                 }
 
                 command |= argument[0] == '-' && flag == 'c';
-                values += flag is 'o' or 'O' ? 1 : 0;
+                values += flag is 'o' or 'O' || (terminalOption && flag == 'T') ? 1 : 0;
             }
 
             index += 1 + values;

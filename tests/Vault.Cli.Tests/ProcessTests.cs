@@ -278,9 +278,10 @@ public sealed class ProcessTests
     [InlineData("TERM", "SIGTERM")]
     [InlineData("INT", "SIGINT")]
     [InlineData("HUP", "SIGHUP")]
+    [InlineData("QUIT", "SIGQUIT")]
     public async Task ASignalToTheCliReachesTheChild(string signal, string recorded)
     {
-        if (signal == "INT" && InTerminalForeground())
+        if (signal is "INT" or "QUIT" && InTerminalForeground())
         {
             // Run from an interactive terminal, SIGINT is the terminal's to
             // deliver and is not forwarded; CI has no terminal.
@@ -316,6 +317,43 @@ public sealed class ProcessTests
         Assert.True(run.ExitCode == 7, run.Stderr);
         Assert.Empty(run.Stderr);
         Assert.Equal(["ready", "signal " + recorded], ChildReport.Read(files.ReportPath)!.Events);
+    }
+
+    /// <summary>
+    /// Every signal the CLI handles, sent while <c>vault run</c> is still
+    /// waiting on a server that never answers, exits 115 and starts no child.
+    /// </summary>
+    [LinuxTheory]
+    [InlineData("TERM")]
+    [InlineData("INT")]
+    [InlineData("QUIT")]
+    [InlineData("HUP")]
+    public async Task ASignalBeforeTheChildStartsExits115(string signal)
+    {
+        using QuietListener silent = new();
+        using RunHarness files = new();
+        Dictionary<string, string> environment = Environment(CliHarness.IssuedKey(), $"https://127.0.0.1:{silent.Port}");
+        environment[TestChild.ReportVariable] = files.ReportPath;
+
+        ProcessRun run = await ProcessRun.StartAsync(
+            environment,
+            ["run", "--secret", $"DB_PASSWORD={CliHarness.EntryId:D}/Password", "--", .. RunHarness.Child()],
+            async process =>
+            {
+                Stopwatch waited = Stopwatch.StartNew();
+                while (!silent.WasConnected && waited.Elapsed < TimeSpan.FromSeconds(20))
+                {
+                    await Task.Delay(50);
+                }
+
+                Assert.True(silent.WasConnected, "The CLI never connected.");
+                using Process kill = Process.Start("kill", [$"-{signal}", process.Id.ToString(System.Globalization.CultureInfo.InvariantCulture)])!;
+                await kill.WaitForExitAsync();
+            });
+
+        Assert.True(run.ExitCode == 115, run.Stderr);
+        Assert.Empty(run.Stdout);
+        Assert.Null(ChildReport.Read(files.ReportPath));
     }
 
     /// <summary>

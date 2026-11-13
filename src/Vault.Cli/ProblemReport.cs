@@ -47,10 +47,14 @@ internal static class ProblemReport
     private const string Redacted = "[redacted]";
 
     /// <param name="redact">
-    /// Text the caller supplied that the server may quote back, such as the
-    /// field names a write sent, which REST v1 names when it refuses one.
-    /// Each is replaced like the token, because a field name typed or piped by
-    /// mistake may be a secret.
+    /// Field names the caller gave a write, which REST v1 quotes when it
+    /// refuses one, as <c>The field "&lt;name&gt;" is missing or not
+    /// valid.</c> (Vault's <c>AgentProblem</c>). Each is replaced where it
+    /// appears in double quotes, the way the server quotes it, and only
+    /// there, so a name that is also an ordinary word, or a single letter,
+    /// leaves the rest of the line readable. Names are replaced before the
+    /// length cap, so a long one is matched whole. A field name typed or
+    /// piped by mistake may be a secret.
     /// </param>
     public static string Describe(
         int status,
@@ -59,14 +63,15 @@ internal static class ProblemReport
         string token,
         IReadOnlyList<string>? redact = null)
     {
-        string[] secrets =
+        (string Find, string Replace)[] secrets =
         [
-            token,
+            (token, Redacted),
             .. (redact ?? [])
                 .SelectMany(text => new[] { text, text.Trim() })
-                .Where(text => text.Length > 0)
+                .Where(text => !string.IsNullOrWhiteSpace(text))
                 .Distinct(StringComparer.Ordinal)
-                .OrderByDescending(text => text.Length),
+                .OrderByDescending(text => text.Length)
+                .Select(text => ($"\"{text}\"", $"\"{Redacted}\"")),
         ];
         string condition = code switch
         {
@@ -135,16 +140,16 @@ internal static class ProblemReport
         }
     }
 
-    private static string? Clean(string? text, string[] secrets)
+    private static string? Clean(string? text, (string Find, string Replace)[] secrets)
     {
         if (text is null)
         {
             return null;
         }
 
-        foreach (string secret in secrets)
+        foreach ((string find, string replace) in secrets)
         {
-            text = text.Replace(secret, Redacted, StringComparison.Ordinal);
+            text = text.Replace(find, replace, StringComparison.Ordinal);
         }
 
         StringBuilder cleaned = new(Math.Min(text.Length, MaximumMemberLength));

@@ -68,11 +68,13 @@ internal static class EntryWrites
             CryptographicOperations.ZeroMemory(bytes);
         }
 
-        if (input is null || input.Fields.Any(field => field is null))
+        if (input is null
+            || input.Fields.Any(field => field is null || !IsWellFormed(field.Name) || !IsWellFormed(field.Value)))
         {
             throw new CliFailure(
                 CliExitCode.Usage,
-                $"stdin is not the JSON vault create reads, {InputShape}, with each name and value a string");
+                $"stdin is not the JSON vault create reads, {InputShape}, with each name and value a string"
+                    + " of whole Unicode characters");
         }
 
         if (input.Fields.Any(field => SameName(field.Name, NameResolution.TitleFieldName)))
@@ -127,7 +129,7 @@ internal static class EntryWrites
             Created,
             JsonSerializer.SerializeToUtf8Bytes(request, CliJsonContext.Default.CreateRequestBody),
             IdempotencyKey: Guid.NewGuid().ToString("D"),
-            Redact: [.. request.Fields.Select(field => field.Name)]));
+            Redact: [.. fields.Select(field => field.Name)]));
         return Written(answer);
     }
 
@@ -320,6 +322,30 @@ internal static class EntryWrites
             Sensitive = field.Sensitive,
             ExistingFieldId = field.Id,
         };
+    }
+
+    /// <summary>
+    /// Whether <paramref name="text"/> is whole Unicode text. A JSON escape or
+    /// a command-line argument can carry half a surrogate pair, which the
+    /// serializer would send as U+FFFD: a value other than the one given,
+    /// and a name the server would quote in a spelling no redaction matches.
+    /// </summary>
+    public static bool IsWellFormed(string text)
+    {
+        ArgumentNullException.ThrowIfNull(text);
+        for (int index = 0; index < text.Length; index++)
+        {
+            if (char.IsHighSurrogate(text[index]) && index + 1 < text.Length && char.IsLowSurrogate(text[index + 1]))
+            {
+                index++;
+            }
+            else if (char.IsSurrogate(text[index]))
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     /// <summary>

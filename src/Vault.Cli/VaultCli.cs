@@ -179,6 +179,15 @@ internal static class VaultCli
             throw new CliFailure(CliExitCode.Usage, problem);
         }
 
+        if ((arguments.Command == CliCommand.Set && !EntryWrites.IsWellFormed(reference!.Field!))
+            || (arguments.Create is CreateOptions create && !EntryWrites.IsWellFormed(create.Title)))
+        {
+            throw new CliFailure(
+                CliExitCode.Usage,
+                "a field name or a title on the command line holds half a surrogate pair, which would be sent as"
+                    + " a different character");
+        }
+
         IReadOnlyList<FieldRequestBody> createFields = [];
         string? value = null;
         if (arguments.Stdin)

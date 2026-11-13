@@ -1307,6 +1307,127 @@ public sealed class WriteCommandTests
             stderr);
     }
 
+    /// <summary>
+    /// A name past the 200-character cap on a problem member is replaced
+    /// before the cap applies, and a sent name that contains another is
+    /// replaced whole, so no run of either survives.
+    /// </summary>
+    [Fact]
+    public async Task ARefusalNeverRepeatsALongNameOrOneThatContainsAnother()
+    {
+        string shorter = "SECRET-" + new string('q', 40);
+        string longer = shorter + new string('z', 150);
+        WriteServer server = new WriteServer().On(
+            HttpMethod.Post,
+            EntriesPath,
+            InvalidField(longer, "Invalid request", "invalid-request"));
+
+        CliRun run = await Run(
+            server,
+            $$"""{"fields":[{"name":"{{shorter}}","value":"x"},{"name":"{{longer}}","value":"y"}]}""",
+            "create", "--vault", Vault, "--template", "SecureNote", "--title", "T", "--stdin");
+
+        Assert.Equal(111, run.ExitCode);
+        foreach (string name in new[] { shorter, longer })
+        {
+            for (int start = 0; start + 8 <= name.Length; start++)
+            {
+                Assert.DoesNotContain(name.Substring(start, 8), run.Stderr, StringComparison.Ordinal);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Only a quoted name is replaced, so a field named like an ordinary word
+    /// or a single letter, and the title the CLI sends itself, leave the rest
+    /// of the refusal, its type included, as the server wrote it.
+    /// </summary>
+    [Theory]
+    [InlineData("key")]
+    [InlineData("e")]
+    [InlineData(" ")]
+    public async Task ARefusalKeepsTheTextAroundAFieldName(string name)
+    {
+        WriteServer server = new WriteServer().On(
+            HttpMethod.Post,
+            EntriesPath,
+            InvalidField("Title", "This key does not hold the request", "idempotency-key-conflict"));
+
+        CliRun run = await Run(
+            server,
+            $$"""{"fields":[{"name":"{{name}}","value":"x"}]}""",
+            "create", "--vault", Vault, "--template", "SecureNote", "--title", new string('t', 201), "--stdin");
+
+        Assert.Equal(111, run.ExitCode);
+        Assert.Contains(
+            ": This key does not hold the request: The field \"Title\" is missing or not valid."
+                + " (https://vault.invalid/problems/idempotency-key-conflict)",
+            run.Stderr,
+            StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// Half a surrogate pair would be sent as U+FFFD: a different value, and
+    /// a name the server would quote in a spelling the redaction does not
+    /// know. It is refused, from stdin or from the command line.
+    /// </summary>
+    [Theory]
+    [InlineData("""{"fields":[{"name":"a\ud800b","value":"x"}]}""", "create")]
+    [InlineData("""{"fields":[{"name":"Key","value":"x\udc00"}]}""", "create")]
+    [InlineData("""{"fields":[{"name":"Key","value":"x\ud800"}]}""", "create")]
+    [InlineData(Secret, "set")]
+    [InlineData(null, "title")]
+    public async Task HalfASurrogatePairIsRefusedBeforeAnyRequest(string? stdin, string form)
+    {
+        WriteServer server = Revisions(EntryBody(7)).On(HttpMethod.Post, EntriesPath, WriteServer.Empty(HttpStatusCode.Created));
+        string[] arguments = form switch
+        {
+            "create" => ["create", "--vault", Vault, "--template", "SecureNote", "--title", "T", "--stdin"],
+            "set" => ["set", $"{Entry}/a\ud800b", "--stdin"],
+            _ => ["create", "--vault", Vault, "--template", "SecureNote", "--title", "T\udfff"],
+        };
+
+        CliRun run = await Run(server, stdin, arguments);
+
+        Assert.Equal(100, run.ExitCode);
+        Assert.Empty(server.Requests);
+    }
+
+    [Fact]
+    public async Task AWholeSurrogatePairIsSentAsItIs()
+    {
+        WriteServer server = Created();
+
+        CliRun run = await Run(
+            server,
+            """{"fields":[{"name":"Key","value":"x\ud83d\udd11"}]}""",
+            "create", "--vault", Vault, "--template", "SecureNote", "--title", "T", "--stdin");
+
+        Assert.Equal(0, run.ExitCode);
+        Assert.Contains("\"value\":\"x\\uD83D\\uDD11\"", server.Requests[^1].Body, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// A 400 problem as REST v1 writes one for a field it refuses.
+    /// </summary>
+    private static Func<HttpResponseMessage> InvalidField(string field, string title, string type)
+    {
+        return () =>
+        {
+            string body = System.Text.Json.JsonSerializer.Serialize(
+                $"The field \"{field}\" is missing or not valid.",
+                CliTestJsonContext.Default.String);
+            HttpResponseMessage response = new(HttpStatusCode.BadRequest)
+            {
+                Content = new StringContent(
+                    $$"""{"type":"https://vault.invalid/problems/{{type}}","title":"{{title}}","status":400,"detail":{{body}}}""",
+                    Encoding.UTF8),
+            };
+            response.Content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue(WriteServer.ProblemMediaType);
+            return response;
+        };
+    }
+
     private static string Kept(string name, bool sensitive, string id)
     {
         return $$"""{"name":"{{name}}","value":null,"sensitive":{{(sensitive ? "true" : "false")}},"existingFieldId":"{{id}}"}""";

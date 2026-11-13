@@ -513,7 +513,9 @@ line ending, a line feed or a carriage return and line feed, which is what
 itself end in one is given with two. A value that is empty or only whitespace
 once that is removed, which the server would store as an empty value, stdin
 that is not UTF-8, and stdin that starts with a UTF-8 byte order mark, are
-refused with 100. A stdin that is a terminal is refused with 100 without being
+refused with 100, and so is a `vault create` name or value, or a field name or
+title on the command line, holding half a surrogate pair, which would reach
+the server as a different character. A stdin that is a terminal is refused with 100 without being
 read, because a typed value would be echoed and an unattended run would wait
 for it. Ctrl+C or `SIGTERM` while stdin is being read exits 115. Windows
 PowerShell 5.1 sends every character outside ASCII down a pipe as `?` unless
@@ -595,9 +597,10 @@ The stderr line starts `vault: `, names the condition and the HTTP status, and
 then, when the server answered with a problem document, its `title`, `detail`,
 and `type`, and for an oversized limit its `maximumLimit` when that is a whole
 number. Nothing else from the response is repeated, nothing read from stdin
-is repeated, and no diagnostic repeats a value typed on the command line: a
-write's refusal has every field name the write sent replaced with
-`[redacted]` wherever the server quoted it, as the key is, because a secret pasted into the
+is repeated, and no diagnostic repeats a value typed on the command line: in
+a write's refusal, each field name the caller gave, as `vault set`'s
+reference or on `vault create`'s stdin, is replaced with `[redacted]` where
+the server quotes it, `The field "..."`, as the key is, because a secret pasted into the
 wrong place would otherwise land in a CI log. Control and formatting
 characters in the server's text are replaced with `?`, so the line stays one
 line.

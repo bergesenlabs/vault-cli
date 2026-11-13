@@ -345,7 +345,9 @@ regardless, and cannot be combined.
 
 The JSON is one line ending in a line feed, with exactly these members and no
 others. A member the server adds is not passed on, and nothing is computed: no
-count, no total, no "has more". Times are written as the server sent them.
+count, no total, no "has more". Times and names read back exactly as the server
+sent them; a few characters, such as those outside the Basic Multilingual
+Plane, are written as JSON escapes.
 
 ```text
 vault vaults   {"items":[{"id","name","createdAtUtc","updatedAtUtc",
@@ -373,11 +375,12 @@ line in the table that starts `truncated:` and names the limit. With
 `--complete` it exits 112 instead, with nothing on stdout and the limit named on
 stderr. To see the rest, narrow the query or raise `--limit`.
 
-`--limit` is sent as given. A limit above the endpoint's maximum is refused by
-the server, not quietly reduced, and the CLI reports the refusal with its
-`maximumLimit` and exits 111 after that one request. A limit below 1 reaches the
-server too, and its `limit-invalid` refusal is 111. Only text that is not a
-whole number is refused before sending, with 100.
+`--limit` is sent as the whole number it names. A limit above the endpoint's
+maximum is refused by the server, not quietly reduced, and the CLI reports the
+refusal with its `maximumLimit` and exits 111 after that one request. A limit
+below 1 reaches the server too, and its `limit-invalid` refusal is 111. Only
+text that is not a whole number, or a whole number outside the 32-bit range,
+which the server could not read either, is refused before sending, with 100.
 
 A `404`, such as a vault outside the key's scope, is absent, 106, with nothing
 on stdout. A result the key may see that holds nothing is written as an empty

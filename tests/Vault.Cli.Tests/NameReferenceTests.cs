@@ -133,6 +133,45 @@ public sealed class NameReferenceTests
     }
 
     /// <summary>
+    /// Search labels a hit with the NFKC-folded, lowercased title, so a title
+    /// holding a compatibility character (a full-width letter, a ligature, the
+    /// Kelvin sign) comes back in its folded spelling and is still a candidate
+    /// for a reference that spells it as stored. Lowercasing alone would miss
+    /// each of these.
+    /// </summary>
+    [Theory]
+    [InlineData("Ｐrod DB", "prod db")]
+    [InlineData("Oﬃce", "office")]
+    [InlineData("Kelvin", "kelvin")]
+    public async Task ATitleWithACompatibilityCharacterResolvesFromItsFoldedHit(string stored, string label)
+    {
+        StubHandler stub = Server(Hits(false, Hit(Entry1, Vault, null, label)), (Entry1, stored));
+
+        CliRun run = await Get($"Personal/{stored}/Password", stub);
+
+        Assert.Equal(0, run.ExitCode);
+        Assert.Equal($"value of {Entry1}", run.StdoutText);
+        Assert.Equal($"/api/v1/entries/{Entry1}", stub.Requests[2].Uri.AbsolutePath);
+        Assert.Equal($"/api/v1/entries/{Entry1}/fields/Password", stub.Requests[3].Uri.AbsolutePath);
+    }
+
+    /// <summary>
+    /// The title's length is measured as search measures a query, with
+    /// surrounding spaces set aside, so 200 characters with a space either
+    /// side are sent.
+    /// </summary>
+    [Fact]
+    public async Task ATitleOf200CharactersWithSurroundingSpacesIsSent()
+    {
+        StubHandler stub = Server(Hits(false));
+
+        CliRun run = await Get($"Personal/ {new string('t', 200)} /Password", stub);
+
+        Assert.Equal(106, run.ExitCode);
+        Assert.Equal(2, stub.Requests.Count);
+    }
+
+    /// <summary>
     /// A candidate whose normalized title matches but whose stored title is
     /// not the reference's, ordinally, is not a match. There is no fallback
     /// to the case-folded comparison once the exact one finds nothing.

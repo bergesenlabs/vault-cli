@@ -268,8 +268,9 @@ internal sealed record CliArguments(
     /// <summary>
     /// The limit, as a whole number. Its range is the server's to judge, so a
     /// limit below 1 or above the endpoint's maximum is sent as given and the
-    /// server's refusal is reported; only text that is not a number at all is
-    /// refused here, because it could not be sent as one.
+    /// server's refusal is reported. Only text that is not a whole number in
+    /// the 32-bit range is refused here: the server's parameter could not
+    /// bind it either, so it could not be sent as a limit.
     /// </summary>
     private static int? ParseLimit(Dictionary<string, string?> options, string usage)
     {
@@ -278,8 +279,17 @@ internal sealed record CliArguments(
             return null;
         }
 
-        return int.TryParse(value, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out int limit)
-            ? limit
+        if (int.TryParse(value, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out int limit))
+        {
+            return limit;
+        }
+
+        return System.Numerics.BigInteger.TryParse(
+                value,
+                NumberStyles.AllowLeadingSign,
+                CultureInfo.InvariantCulture,
+                out _)
+            ? throw Failure($"{LimitOption} is out of range", usage)
             : throw Failure($"{LimitOption} needs a whole number", usage);
     }
 

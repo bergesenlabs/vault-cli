@@ -548,6 +548,47 @@ public sealed class DiscoveryCommandTests
     [InlineData("search", "a", "b")]
     public async Task AMisusedOptionOrArgumentExits100WithNoRequest(params string[] arguments)
     {
+        await AssertRefused(arguments);
+    }
+
+    /// <summary>
+    /// A whole number the 32-bit limit cannot hold is said to be out of
+    /// range, not to be no number; 2147483647 is the last that is sent.
+    /// </summary>
+    [Theory]
+    [InlineData("2147483647", "?vaultId=11111111-1111-4111-8111-111111111111&limit=2147483647", null)]
+    [InlineData("+5", "?vaultId=11111111-1111-4111-8111-111111111111&limit=5", null)]
+    [InlineData("2147483648", null, "--limit is out of range")]
+    [InlineData("-2147483649", null, "--limit is out of range")]
+    [InlineData("5x", null, "--limit needs a whole number")]
+    public async Task ALimitIsSentAsTheWholeNumberItNamesOrRefusedForWhatItIs(string limit, string? query, string? refusal)
+    {
+        StubHandler stub = Server();
+
+        CliRun run = await CliHarness.RunAsync(
+            CliHarness.Environment(CliHarness.IssuedKey()),
+            stub,
+            "list",
+            "--vault",
+            Personal,
+            "--limit",
+            limit);
+
+        if (refusal is null)
+        {
+            Assert.Equal(0, run.ExitCode);
+            Assert.Equal(query, Assert.Single(stub.Requests).Uri.Query);
+        }
+        else
+        {
+            Assert.Equal(100, run.ExitCode);
+            Assert.StartsWith($"vault: {refusal}; usage: vault list ", run.Stderr, StringComparison.Ordinal);
+            Assert.Empty(stub.Requests);
+        }
+    }
+
+    private static async Task AssertRefused(string[] arguments)
+    {
         StubHandler stub = Server();
 
         CliRun run = await CliHarness.RunAsync(CliHarness.Environment(CliHarness.IssuedKey()), stub, arguments);

@@ -15,9 +15,11 @@ namespace Vault.Cli;
 /// The JSON is the server's body re-written through the shapes in
 /// <c>DiscoveryBodies.cs</c>: the items, and for a bounded result the limit
 /// and the truncated flag, and nothing the CLI inferred. It is one line,
-/// ending in a line feed. Characters are written as UTF-8 and escaped only
-/// where JSON requires it, a quote, a backslash, or a control character, so a
-/// name or a time reads as the server stored it.
+/// ending in a line feed. Most characters, a time's <c>+</c> and accented
+/// letters included, are written as UTF-8; quotes, backslashes, control
+/// characters, and a few others, such as characters outside the Basic
+/// Multilingual Plane and U+2028, are written as JSON escapes. Either way a
+/// JSON reader gets back exactly the text the server sent.
 /// </para>
 /// <para>
 /// The table is for a person. Every name and title in it is server text, so a

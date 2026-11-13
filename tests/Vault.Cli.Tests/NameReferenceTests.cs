@@ -134,15 +134,17 @@ public sealed class NameReferenceTests
 
     /// <summary>
     /// Search labels a hit with the NFKC-folded, lowercased title, so a title
-    /// holding a compatibility character (a full-width letter, a ligature, the
-    /// Kelvin sign) comes back in its folded spelling and is still a candidate
-    /// for a reference that spells it as stored. Lowercasing alone would miss
-    /// each of these.
+    /// holding a compatibility character (a full-width letter, a ligature, a
+    /// circled digit) comes back in its folded spelling and is still a
+    /// candidate for a reference that spells it as stored. Lowercasing alone
+    /// would miss each of these. A line feed in a title comes back as a space,
+    /// because a summary cannot hold one inside a value.
     /// </summary>
     [Theory]
     [InlineData("Ｐrod DB", "prod db")]
     [InlineData("Oﬃce", "office")]
-    [InlineData("Kelvin", "kelvin")]
+    [InlineData("Rack ①", "rack 1")]
+    [InlineData("Prod\nDB", "prod db")]
     public async Task ATitleWithACompatibilityCharacterResolvesFromItsFoldedHit(string stored, string label)
     {
         StubHandler stub = Server(Hits(false, Hit(Entry1, Vault, null, label)), (Entry1, stored));

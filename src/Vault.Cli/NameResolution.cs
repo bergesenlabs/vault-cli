@@ -147,7 +147,9 @@ internal static class NameResolution
                     + " resolved with certainty; qualify it with a collection, or use the id form");
         }
 
-        string normalized = Normalize(title);
+        // A summary replaces a line feed inside a value with a space, so a
+        // hit's title carries one where the stored title has a line feed.
+        string normalized = Normalize(title).Replace('\n', ' ');
         Guid[] candidates =
         [
             .. search.Items

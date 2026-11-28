@@ -62,9 +62,10 @@ its GitHub release carries three files, named for the version:
 | `SHA256SUMS` | The SHA-256 of both, in `sha256sum` format |
 
 For `v0.1.0` those are `vault-0.1.0-linux-x64`, `vault-0.1.0-win-x64.exe`, and
-`SHA256SUMS`. The repository is private, so a download needs a GitHub
-credential that can read it; `gh` signed in as such an account is the simplest.
-Leave the tag off `gh release download` to take the latest release.
+`SHA256SUMS`. The repository is public, so they download without signing in,
+from `https://github.com/bergesenlabs/vault-cli/releases/download/<tag>/<asset>`
+or with `gh release download` as below. Leave the tag off `gh release download`
+to take the latest release.
 
 On Linux, where each step runs only if the one before it succeeded, so a file
 that fails its checksum is never installed:
@@ -114,11 +115,11 @@ the linker, and the .NET SDK. Running
 `.github/scripts/build-binaries.sh <version> <output>` from the tag on that
 toolchain gives the bytes `SHA256SUMS` names; native AOT links the build
 host's C runtime objects, so a different clang, linker, or distribution can
-give different `linux-x64` bytes without anything being wrong. GitHub stores
-build provenance attestations only for public repositories on this
-organization's plan, so a release of this private repository carries none;
-once the repository is public, the release attests both binaries and
+give different `linux-x64` bytes without anything being wrong. Each release
+made since the repository became public attests both binaries, and
 `gh attestation verify <file> --repo bergesenlabs/vault-cli` checks one.
+`v0.1.0` was released while the repository was private, when GitHub stored no
+attestations for it on this organization's plan, so it carries none.
 
 To build from a checkout instead, with the .NET SDK that `global.json` pins:
 
